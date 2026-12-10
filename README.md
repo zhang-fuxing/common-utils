@@ -53,7 +53,7 @@ mvn clean install
 <dependency>
     <groupId>com.github.zhang-fuxing</groupId>
     <artifactId>common-utils</artifactId>
-    <version>0.0.8</version>
+    <version>0.0.9</version>
 </dependency>
 ```
 
@@ -65,7 +65,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.github.zhang-fuxing:common-utils:0.0.8'
+    implementation 'com.github.zhang-fuxing:common-utils:0.0.9'
 }
 ```
 
