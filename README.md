@@ -1,6 +1,6 @@
 # common-utils
 
-日常开发中常用的 Java 工具类集合，目前包含字符串格式化、Map 构建与转换、数据大小格式化、数字解析、反射、Lambda 名称提取以及控制台进度条能力。
+日常开发中常用的 Java 工具类集合，目前包含字符串格式化、Map 构建与转换、数据大小格式化、数字解析、反射、Lambda 名称提取、控制台进度条以及 LibreOffice 文档转换能力。
 
 ## 特性
 
@@ -13,11 +13,16 @@
 - **反射工具**：字段读写、方法调用、构造实例；自动处理继承、私有成员、重载与变长参数，并按 JDK 版本选择访问策略
 - **Lambda 名称提取**：通过可序列化方法引用获取方法名，并按 JavaBean 规则推导字段名
 - **控制台进度条**：内置 9 种文本样式，支持自定义字符、宽度、百分比与附加文本；可原地刷新，并提供进度变化钩子
+- **文档转换**：一个 client 即可把 Word / Excel / 文本转成 PDF 并写入 `OutputStream`，无需引入 LibreOffice 的 Java 依赖；Spring Boot 环境自动装配
+- **多文档合并**：装饰器模式实现，不改变原有客户端；按顺序把多个文档合成一个 PDF（非 PDF 先转换再合并），合并能力可选、可拆卸
 
 ## 环境要求
 
-- 源码仅使用 Java 8 语法（lambda / 方法引用），`pom.xml` 通过 `maven.compiler.release=8` 约束字节码版本；本仓库在 JDK 17 + Maven 3.9 下构建验证通过
+- 编译基线为 Java 17，`pom.xml` 通过 `maven.compiler.release=17` 约束字节码版本；本仓库在 JDK 17 + Maven 3.9 下构建验证通过
+- Spring Boot 相关能力面向 Spring Boot 2.7.x / 3.x，依赖以 `provided` + `optional` 引入，不会传递给使用方；注意本库字节码基线是 17，Boot 2.7 应用同样需要运行在 JDK 17+
 - 测试基于 JUnit 5（Jupiter），通过 `mvn test` 运行
+- `LibreOfficeClient` 需要本机安装 LibreOffice，未安装时不影响编译和其他工具类使用
+- 多文档合并依赖 Apache PDFBox（`org.apache.pdfbox:pdfbox`，可选依赖，本库不会传递给使用方）；不用合并功能就不需要引入，Spring Boot 场景下也只有在开启 `merge-enabled` 时才需要
 
 ## 快速开始
 
@@ -457,10 +462,387 @@ Map<Object, Object> map = MapUtils.mapOf("name", "zhang", "age", 18);
 Map<String, String> result = MapUtils.convert(map, String::valueOf, String::valueOf);
 ```
 
+## LibreOfficeClient 文档转换
+
+把 Word / Excel / 文本等文档转成 PDF 或其他格式，直接写入 `OutputStream`。使用方不需要引入任何 LibreOffice 的 Java 依赖，只要机器上装了 LibreOffice。
+
+### 为什么走命令行而不是 UNO
+
+| 方案 | 结果 |
+|---|---|
+| UNO（`loadComponentFromURL`） | 打开 pptx / Impress 会阻塞不回包，服务端线程被占住，后续请求一起挂；桥接线程又不是守护线程，`main` 返回后 JVM 不退出 |
+| CLI（`soffice --headless --convert-to`） | 同样的 pptx 转换正常完成；进程隔离，超时可直接杀掉，不会污染宿主 JVM |
+
+所以本库统一走 CLI：每次转换启动一个独立进程，转换完进程即退出。
+
+### 安装 LibreOffice
+
+#### Windows
+
+1. 从官网下载安装包：<https://www.libreoffice.org/download/download-libreoffice/>
+2. 双击 msi 按默认选项安装，默认路径为 `C:\Program Files\LibreOffice\program\soffice.exe`
+3. 验证：
+
+```powershell
+& "C:\Program Files\LibreOffice\program\soffice.exe" --version
+```
+
+客户端已内置以下查找顺序，通常装完即可直接用，不用配置：
+
+1. `builder().executable(...)` 显式指定
+2. JVM 参数 `-Dlibreoffice.executable=...`
+3. 环境变量 `LIBREOFFICE_HOME`（LibreOffice 安装根目录）或 `SOFFICE_PATH`（直接指向 soffice）
+4. `PATH` 中的 `soffice`
+5. 常见安装目录：`C:\Program Files\LibreOffice\program`、`C:\Program Files (x86)\...`、`%LOCALAPPDATA%\Programs\LibreOffice\program`
+
+便携版（解压版）没有注册到系统，用 `SOFFICE_PATH` 或 `builder().executable(...)` 指到解压目录下的 `program\soffice.exe` 即可。
+
+#### Linux
+
+Debian / Ubuntu：
+
+```bash
+sudo apt-get update
+# 只做 Word 转 PDF 装 writer 就够；还要转 Excel / PPT 再加 calc、impress
+sudo apt-get install -y libreoffice-writer libreoffice-calc libreoffice-impress
+
+# 中文字体，缺少时 PDF 里的中文会变成方块
+sudo apt-get install -y fonts-noto-cjk fonts-wqy-zenhei
+```
+
+CentOS / RHEL / Rocky / AlmaLinux：
+
+```bash
+sudo dnf install -y libreoffice libreoffice-headless libreoffice-writer libreoffice-calc
+sudo dnf install -y google-noto-sans-cjk-fonts wqy-zenhei-fonts
+
+# CentOS 7 等老版本把 headless 拆成单独的包
+sudo yum install -y libreoffice libreoffice-headless libreoffice-writer
+```
+
+安装后验证：
+
+```bash
+which soffice
+soffice --version
+soffice --headless --convert-to pdf --outdir /tmp /tmp/test.docx
+```
+
+Docker 镜像里建议只装需要的组件，体积能小很多：
+
+```dockerfile
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libreoffice-writer fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+以服务账号（非 root、无 HOME）运行时，本库会通过 `-env:UserInstallation=file:///...` 指定独立的用户配置目录，不依赖 `HOME`；但临时目录必须可写。
+
+### 基础用法
+
+```java
+// 自动查找本机 soffice
+LibreOfficeClient client = LibreOfficeClient.create();
+
+// 文件 → 输出流
+try (OutputStream out = Files.newOutputStream(Paths.get("report.pdf"))) {
+    client.convertToPdf(new File("report.docx"), out);
+}
+
+// 文件 → 文件
+client.convertToPdf(Paths.get("report.docx"), Paths.get("report.pdf"));
+
+// 内存 → 内存
+byte[] pdf = client.convertToPdf(docxBytes, "report.docx");
+
+client.close();   // 清理临时目录
+```
+
+完整的可运行示例见 `com.github.zhangfuxing.office.libreoffice.LibreOfficeClientExample`，命令行直接跑：
+
+```bash
+java -cp common-utils.jar com.github.zhangfuxing.office.libreoffice.LibreOfficeClientExample report.docx report.pdf
+```
+
+`fileName` 必须带扩展名，LibreOffice 靠扩展名选择导入过滤器。临时文件内部会重命名为 ASCII 名称，所以中文文件名不会引发编码问题。
+
+### 转换其他格式
+
+```java
+// Word 转 doc/docx/rtf 这类同模块格式
+client.convert(docxBytes, "report.docx", "doc", outputStream);
+
+// CSV 转 PDF（CSV 的导入参数已内置）
+client.convert(Paths.get("data.csv"), "pdf", Paths.get("data.pdf"));
+
+// 用内置导出格式，不用记过滤器名
+client.convert(docxBytes, "report.docx", LibreOfficeExportFormat.DOC, outputStream);
+```
+
+**目标格式必须和源文档同模块**。LibreOffice 的导出过滤器绑在模块上，跨模块没有对应过滤器：
+
+| 源文档 | 可以导出 | 不能导出 |
+|---|---|---|
+| doc / docx / odt / rtf / txt | doc、docx、odt、rtf、txt、pdf | xls、xlsx、ppt、pptx |
+| xls / xlsx / ods / csv | xls、xlsx、ods、pdf | doc、docx、ppt、pptx |
+| ppt / pptx / odp | ppt、pptx、odp、pdf | doc、docx、xls、xlsx |
+| pdf（按 Draw 图形文档打开） | pdf | doc、docx、xls、xlsx、ppt、pptx |
+
+两个典型误区：
+
+- **PDF 转 Word 做不到**。PDF 进 LibreOffice 是 Draw 文档，每页都是图形对象，没有 Writer 的导出过滤器；要转 Word 只能靠 OCR 或专业转换工具（Aspose、Adobe 等），本库不做。
+- **xlsx 转 docx 做不到**。Calc 里没有 `MS Word 2007 XML`，强行指定只会得到 `Error Area:Io Class:Write Code:16`。
+
+这类请求会在启动 soffice 之前被拦下，抛 `IllegalArgumentException`，消息里写清源模块和它可用的格式：
+
+```
+不能把 data.xlsx（Calc 电子表格）导出为 DOCX（Word 2007+ 文档）：
+LibreOffice 的导出过滤器与打开文档的模块绑定，只能同模块内互转或导出 PDF。
+该模块可导出：PDF、XLS、XLSX、ODS。
+```
+
+所以 `convert(...)` 的定位是「同模块换版本 / 换容器 / 转 PDF」，不是「任意格式互转」。
+
+### 内置导出格式 LibreOfficeExportFormat
+
+`--convert-to` 除了扩展名，还可以带导出过滤器，用来锁定具体版本或变体。常用的已固化成枚举：
+
+| 枚举 | `--convert-to` 取值 | 说明 | 可用的源文档 |
+|---|---|---|---|
+| `PDF` | `pdf` | 不指定过滤器，由文档类型决定 | 全部模块 |
+| `DOC` | `doc:MS Word 97` | Word 97-2003 | Writer |
+| `DOCX` | `docx:MS Word 2007 XML` | Word 2007+ | Writer |
+| `XLS` | `xls:MS Excel 97` | Excel 97-2003 | Calc |
+| `XLSX` | `xlsx:Calc MS Excel 2007 XML` | Excel 2007+ | Calc |
+| `PPT` | `ppt:MS PowerPoint 97` | PowerPoint 97-2003 | Impress |
+| `PPTX` | `pptx:Impress MS PowerPoint 2007 XML` | PowerPoint 2007+ | Impress |
+| `ODT` | `odt:writer8` | OpenDocument 文本 | Writer |
+| `ODS` | `ods:calc8` | OpenDocument 表格 | Calc |
+| `ODP` | `odp:impress8` | OpenDocument 演示 | Impress |
+| `RTF` | `rtf:Rich Text Format` | RTF | Writer |
+| `TXT` | `txt:Text (encoded):UTF8` | 纯文本，UTF-8 | Writer |
+
+```java
+client.convert(docxBytes, "report.docx", LibreOfficeExportFormat.DOCX, outputStream);
+client.convert(xlsxBytes, "data.xlsx", LibreOfficeExportFormat.PDF, outputStream);
+```
+
+模块归属也可以自己查：`LibreOfficeDocumentType.ofFileName("data.xlsx")` 得到 `CALC`，`CALC.supportedFormats()` 得到 `PDF、XLS、XLSX、ODS`。
+
+几个容易踩的点：
+
+- **PDF 不要写死过滤器**。`writer_pdf_Export` 只适用于 Writer，`calc_pdf_Export` 只适用于 Calc，`impress_pdf_Export` 只适用于 Impress。写死以后拿 xlsx 转 PDF 会直接失败，所以枚举里的 `PDF` 只给 `pdf`，让 LibreOffice 自己选。
+- **HTML 同理**，不同模块的过滤器名不同（`HTML (StarWriter)` / `HTML (StarCalc)` / `impress_html_Export`），需要时用字符串重载自己指定。
+- **跨模块不校验扩展名之外的线索**：模块按源文件扩展名判断，扩展名识别不出时（自定义后缀）不拦截，交给 LibreOffice 自己报错。
+- 上面这些过滤器名都在 LibreOffice 25.8 上实测过，产物文件头校验通过（doc 是 OLE2 复合文档、docx/xlsx/pptx 是 zip、rtf 以 `{\rtf` 开头、pdf 以 `%PDF` 开头）。
+
+### 内置导入过滤器 LibreOfficeInputFilter
+
+`--infilter` 的取值是一串带数字的过滤器参数，手写容易错位。常用的已固化成枚举：
+
+| 枚举 | 扩展名 | 过滤器取值 | 说明 |
+|---|---|---|---|
+| `CSV` | csv | `Text - txt - csv (StarCalc):44,34,76,1` | 逗号分隔，双引号包裹，UTF-8 |
+| `CSV_SEMICOLON` | csv | `Text - txt - csv (StarCalc):59,34,76,1` | 分号分隔，欧洲区域 Excel 导出的 csv 常见 |
+| `TSV` | tsv | `Text - txt - csv (StarCalc):9,34,76,1` | 制表符分隔 |
+
+参数含义（以 CSV 为例）：`44` 字段分隔符（逗号）、`34` 文本分隔符（双引号）、`76` 字符集（UTF-8）、`1` 从第 1 行开始读取。
+
+客户端默认启用 `CSV` 与 `TSV`，碰到分号分隔的 csv 这样切换：
+
+```java
+LibreOfficeClient client = LibreOfficeClient.builder()
+        .inputFilter(LibreOfficeInputFilter.CSV_SEMICOLON)
+        .build();
+
+// 一次启用多个
+LibreOfficeClient multiple = LibreOfficeClient.builder()
+        .inputFilters(LibreOfficeInputFilter.CSV, LibreOfficeInputFilter.TSV)
+        .build();
+```
+
+内置枚举覆盖不到的格式，仍然用字符串重载自定义：
+
+```java
+LibreOfficeClient.builder().inputFilter("txt", "Text (encoded):UTF8").build();
+```
+
+| 方法 | 说明 |
+|---|---|
+| `convertToPdf(byte[], String)` | 转 PDF，返回字节数组（结果完整读入内存） |
+| `convertToPdf(byte[], String, OutputStream)` | 转 PDF 写入流 |
+| `convertToPdf(InputStream, String, OutputStream)` | 流 → 流，不关闭任何流，输入流式落盘 |
+| `convertToPdf(File, OutputStream)` / `convertToPdf(Path, OutputStream)` | 文件 → 流，全程流式 |
+| `convertToPdf(File, File)` / `convertToPdf(Path, Path)` | 文件 → 文件，自动建父目录，全程流式 |
+| `convert(byte[], String, String, OutputStream)` | 转任意格式写入流 |
+| `convert(byte[], String, LibreOfficeExportFormat, OutputStream)` | 用内置导出格式写入流 |
+| `convert(Path, String, OutputStream)` / `convert(Path, String, Path)` | 文件转任意格式，全程流式 |
+| `convert(Path, LibreOfficeExportFormat, OutputStream)` / `(Path, LibreOfficeExportFormat, Path)` | 文件转内置格式，全程流式 |
+| `isAvailable()` | 本机是否找到可用的 soffice |
+
+### 大文件与内存占用
+
+- `File` / `Path` / `InputStream` 入参的方法：输入按 8 KB 缓冲复制到临时文件，转换结果直接从临时文件流式写出，**堆内存恒定，不随文档大小增长**
+- `byte[]` 入参或返回 `byte[]` 的方法：文档本身就在内存里，无法避免；几百 MB 的文档请改用流式方法
+- 转换期间临时目录会保留一份输入副本和输出文件，磁盘需预留约 2 倍文档大小的空间
+- 转换日志也只读取前 4 KB，异常时不会因为日志过大再吃一次内存
+
+### 多文档合并（可选）
+
+`MergeableLibreOfficeClient` 用装饰器模式实现：它不重复实现转换，所有转换方法直接委托给被装饰的 `LibreOfficeClient`，只在外面加一层「多个文档合成一个 PDF」的能力。不需要合并的场景继续用 `LibreOfficeClient`，一行代码都不用改。
+
+合并走的是「各自转 PDF，再用 PDFBox 拼页」的路线，因此 docx、xlsx、pptx、txt、图片导出的 PDF 可以混着合，不依赖 UNO（也就不会踩 Impress 卡死那个坑）。
+
+先引入 PDFBox（可选依赖，本库不会替你传递）：
+
+```xml
+<dependency>
+    <groupId>org.apache.pdfbox</groupId>
+    <artifactId>pdfbox</artifactId>
+    <version>3.0.6</version>
+</dependency>
+```
+
+用法：
+
+```java
+// 方式一：包装已有的客户端，原有配置全部复用
+try (MergeableLibreOfficeClient client = new MergeableLibreOfficeClient(LibreOfficeClient.create())) {
+
+    // 按顺序合并：非 PDF 先转 PDF，已是 PDF 的直接拼
+    client.mergeToPdf(List.of(
+            Paths.get("合同.docx"),
+            Paths.get("报价单.xlsx"),
+            Paths.get("营业执照.pdf")
+    ), Paths.get("投标文件.pdf"));
+
+    // 也可以直接写进响应流，适合 Web 下载
+    client.mergeToPdf(List.of(Paths.get("a.docx"), Paths.get("b.docx")), response.getOutputStream());
+}
+
+// 方式二：快捷创建，内部自己 new LibreOfficeClient
+MergeableLibreOfficeClient client = MergeableLibreOfficeClient.create();
+```
+
+| 方法 | 说明 |
+|---|---|
+| `mergeToPdf(List<Path>, Path)` | 合并到文件，自动建父目录，中途失败不会写坏原文件 |
+| `mergeToPdf(List<Path>, OutputStream)` | 合并后写入流，不关闭流 |
+| `mergeToPdf(List<Path>)` | 返回 `byte[]`，结果整体在内存，超大文档别用 |
+| `getDelegate()` | 拿到被装饰的客户端，需要单独转换时用 |
+
+- **顺序即页序**：列表顺序就是合并后 PDF 的页面顺序
+- **临时文件**：非 PDF 输入会转成临时 PDF，合并完成后统一清理；已经是 `.pdf` 的输入不复制、不转换，直接参与合并
+- **只做页面拼接**：各文档的页眉页脚、页码保持原样，不会自动连续编号；A4 与 Letter 混排时每页尺寸各自保留
+- **大文件**：PDFBox 使用临时文件方式的流缓存（`IOUtils.createTempFileOnlyStreamCache()`），不把整个 PDF 读进堆内存；磁盘需预留约「各文档转 PDF 后体积之和」的空间
+- **并发**：合并本身是单线程的 PDFBox 操作；转换阶段仍受 `LibreOfficeClient` 的 `maxConcurrency` 限制（合并方法内部是串行转换）
+
+### 自定义客户端
+
+```java
+LibreOfficeClient client = LibreOfficeClient.builder()
+        .executable("D:/LibreOffice/program/soffice.exe")   // 不填则自动查找
+        .timeout(Duration.ofSeconds(90))                   // 单次转换超时，默认 2 分钟
+        .maxConcurrency(2)                                 // 同时运行的转换进程数，默认 1
+        .tempDirectory(Paths.get("D:/temp/libreoffice"))    // 临时目录，默认系统临时目录
+        .inputFilter("txt", "Text (encoded):UTF8")         // 覆盖某类扩展名的导入过滤器
+        .build();
+```
+
+`maxConcurrency` 不是越大越好：一个 soffice 进程同一时刻只处理一个转换，本库靠“多进程 + 每个进程独立用户配置目录”实现并发，进程本身要占几百 MB 内存，按机器规格设置。
+
+### Spring Boot 用法
+
+引入 common-utils 后自动装配，直接注入即可：
+
+```java
+@Service
+public class ReportService {
+
+    private final LibreOfficeClient client;
+
+    public ReportService(LibreOfficeClient client) {
+        this.client = client;
+    }
+
+    public void export(File docx, OutputStream out) {
+        client.convertToPdf(docx, out);
+    }
+}
+```
+
+配置项（`application.yml`），前缀是 `libreoffice.config`：
+
+```yaml
+libreoffice:
+  config:
+    enabled: true                 # 关闭自动配置设为 false
+    executable: /usr/bin/soffice  # 不填则自动查找
+    timeout: 2m                   # 单次转换超时
+    max-concurrency: 2            # 并发转换进程数
+    temp-directory: /data/tmp     # 临时目录，需可写
+    merge-enabled: false          # 开启后额外注册可合并的客户端，需 classpath 有 PDFBox
+```
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `libreoffice.config.enabled` | `true` | 是否启用自动配置 |
+| `libreoffice.config.executable` | 自动查找 | soffice 可执行文件路径 |
+| `libreoffice.config.timeout` | `2m` | 单次转换超时，支持 `30s` / `2m` 写法 |
+| `libreoffice.config.max-concurrency` | `1` | 同时运行的最大转换进程数 |
+| `libreoffice.config.temp-directory` | 系统临时目录 | 转换用的临时根目录 |
+| `libreoffice.config.merge-enabled` | `false` | 是否注册 `MergeableLibreOfficeClient`，需要 PDFBox |
+
+需要合并能力时打开开关，直接注入即可：
+
+```yaml
+libreoffice:
+  config:
+    merge-enabled: true
+```
+
+```java
+@Service
+public class BidService {
+
+    private final MergeableLibreOfficeClient client;
+
+    public BidService(MergeableLibreOfficeClient client) {
+        this.client = client;
+    }
+
+    public void merge(List<Path> documents, OutputStream out) {
+        client.mergeToPdf(documents, out);
+    }
+}
+```
+
+- 合并 Bean 只在 `merge-enabled=true` 且 classpath 存在 `org.apache.pdfbox.pdmodel.PDDocument` 时才注册；缺 PDFBox 时不会报错，只是没有这个 Bean
+- 合并 Bean 是包在核心 `LibreOfficeClient` 外面的一层，销毁时不重复关闭底层客户端
+
+- 自动配置类 `LibreOfficeAutoConfiguration` 通过 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` 注册；这套注册机制和 `@AutoConfiguration` 注解都是 Spring Boot 2.7.0 引入的，因此 2.7.x 与 3.x 通用，不需要额外的 `spring.factories`
+- **版本边界**：支持 Spring Boot 2.7.x 和 3.x。Boot 2.6 及更早没有 `AutoConfiguration.imports` 机制和 `@AutoConfiguration` 注解，不支持；Boot 2.7 应用必须运行在 JDK 17 及以上（本库字节码基线）
+- 兼容性通过 Maven profile 实测：`mvn -Pboot27 test` 会用 Spring Boot 2.7.18 重新编译并跑全部用例
+- 容器里已有自己的 `LibreOfficeClient` Bean 时不会覆盖（`@ConditionalOnMissingBean`）
+- 开发机没装 LibreOffice 也不影响应用启动，只有真正调用转换时才抛 `LibreOfficeException`，可用 `isAvailable()` 提前判断
+
+### 注意事项
+
+- **并发**：一个 soffice 进程同一时刻只处理一个转换，需要并发就多进程，本库已按此实现；不要把 `maxConcurrency` 设成远超 CPU 的值
+- **超时**：超时后会强制杀掉进程树（含 soffice 派生的子进程），并把该实例的用户配置目录标记为废弃、下次重建
+- **中文乱码**：几乎都是 Linux 服务器缺中文字体，装 `fonts-noto-cjk` 或 `fonts-wqy-zenhei`
+- **CSV**：headless 下不给导入参数可能卡在导入向导，本库默认传入 `Text - txt - csv (StarCalc):44,34,76,1`（逗号、双引号、UTF-8、首行起始）；编码或分隔符不同时用 `LibreOfficeInputFilter` 切换
+- **Office 格式的导入**：doc / docx / xls / xlsx / ppt / pptx 不需要 `--infilter`，LibreOffice 会按扩展名和文件内容识别；强行指定其他模块的过滤器（例如用 `MS Word 2007 XML` 打开 xlsx）会直接失败
+- **大文件**：`File` / `Path` / `InputStream` 入参的方法全程流式落盘，堆内存恒定，几百 MB 的文档也能转；`byte[]` 系列本身就把内容放在内存里，超大文档别用。临时目录需预留约 2 倍文档大小的磁盘空间
+- **跨模块转换不支持**：xlsx → docx、pdf → docx、pptx → xlsx 这类请求在 LibreOffice 里没有对应导出过滤器，本库会在启动进程前抛 `IllegalArgumentException` 并列出该模块可用的格式；`convertToPdf` 不受此限制，任何文档都能转 PDF
+- **PDF 不是文档**：PDF 在 LibreOffice 里按 Draw 图形文档打开，页面是图形对象，只能再导出 PDF，转 Word / Excel / PPT 需要 OCR 或专业转换工具
+- **不支持**：加密文档、需要宏的转换、需要交互的格式（如带导入向导的纯文本）
+
 ## 构建与测试
 
 ```bash
-mvn test          # 运行单元测试
+mvn test          # 运行单元测试（Spring Boot 3.5.x）
+mvn -Pboot27 test # 用 Spring Boot 2.7.x 再验证一遍自动配置兼容性
 mvn clean package # 打包
 ```
 
@@ -473,6 +855,20 @@ src/main/java/com/github/zhangfuxing/
 │   ├── DataSizeUnit.java      # 数据大小单位与换算
 │   └── NumberParse.java       # 任意对象转数字类型（严格解析 / 宽松转换）
 ├── lambda/LambdaUtils.java    # 方法引用提取方法名 / 字段名
+├── office/libreoffice/
+│   ├── LibreOfficeClient.java       # 文档转 PDF / 其他格式（CLI 调用 soffice）
+│   ├── LibreOfficeConverter.java    # 转换能力接口，供装饰器复用
+│   ├── MergeableLibreOfficeClient.java # 合并客户端（装饰器，可选 PDFBox）
+│   ├── PdfMergeSupport.java         # PDFBox 合并封装（可选依赖隔离在这里）
+│   ├── LibreOfficeClientExample.java # 可运行的用法示例（含全部调用方式）
+│   ├── LibreOfficeFinder.java       # soffice 可执行文件查找
+│   ├── LibreOfficeExportFormat.java # 内置导出格式枚举（docx / xlsx / pptx / pdf ...）
+│   ├── LibreOfficeDocumentType.java # 文档模块识别（Writer / Calc / Impress / Draw）
+│   ├── LibreOfficeInputFilter.java  # 内置导入过滤器枚举（CSV / TSV）
+│   ├── LibreOfficeException.java    # 转换异常
+│   └── spring/
+│       ├── LibreOfficeAutoConfiguration.java  # Spring Boot 自动配置
+│       └── LibreOfficeProperties.java         # 配置项
 ├── progress/
 │   ├── ProgressBar.java       # 控制台文本进度条
 │   ├── ProgressBarStyle.java  # 内置进度条样式

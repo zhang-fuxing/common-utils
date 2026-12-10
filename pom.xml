@@ -12,12 +12,30 @@
 
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <maven.compiler.source>1.8</maven.compiler.source>
-    <maven.compiler.target>1.8</maven.compiler.target>
-    <maven.compiler.release>8</maven.compiler.release>
+    <maven.compiler.source>17</maven.compiler.source>
+    <maven.compiler.target>17</maven.compiler.target>
+    <maven.compiler.release>17</maven.compiler.release>
+    <spring-boot.version>3.5.5</spring-boot.version>
   </properties>
 
   <dependencies>
+    <!-- Spring Boot 自动配置：仅编译期使用，不传递给使用方 -->
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-autoconfigure</artifactId>
+      <version>${spring-boot.version}</version>
+      <scope>provided</scope>
+      <optional>true</optional>
+    </dependency>
+
+    <!-- 合并 PDF 用；可选依赖，只有调用 mergeToPdf 时才需要，不会传递给使用方 -->
+    <dependency>
+      <groupId>org.apache.pdfbox</groupId>
+      <artifactId>pdfbox</artifactId>
+      <version>3.0.6</version>
+      <optional>true</optional>
+    </dependency>
+
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>
@@ -25,4 +43,14 @@
       <scope>test</scope>
     </dependency>
   </dependencies>
+
+  <profiles>
+    <!-- 用 Spring Boot 2.7.x 跑一遍编译与测试，验证自动配置的向下兼容：mvn -Pboot27 test -->
+    <profile>
+      <id>boot27</id>
+      <properties>
+        <spring-boot.version>2.7.18</spring-boot.version>
+      </properties>
+    </profile>
+  </profiles>
 </project>
