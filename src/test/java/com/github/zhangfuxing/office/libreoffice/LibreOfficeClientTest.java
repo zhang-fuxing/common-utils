@@ -13,6 +13,7 @@ import java.nio.file.Paths;
 import java.security.DigestInputStream;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
@@ -372,6 +373,70 @@ public class LibreOfficeClientTest {
 		zip.putNextEntry(new ZipEntry(name));
 		zip.write(content.getBytes(StandardCharsets.UTF_8));
 		zip.closeEntry();
+	}
+
+	@Test
+	public void testProgressEventsOnFailure() {
+		List<LibreOfficeProgressEvent> events = new ArrayList<>();
+		LibreOfficeClient client = LibreOfficeClient.builder()
+				.executable(MISSING_EXECUTABLE)
+				.progressListener(events::add)
+				.build();
+
+		assertThrows(LibreOfficeException.class, () -> client.convertToPdf(
+				"hello".getBytes(StandardCharsets.UTF_8), "a.docx", new ByteArrayOutputStream()));
+
+		assertFalse(events.isEmpty());
+		assertEquals(LibreOfficeProgressEvent.Stage.QUEUED, events.get(0).getStage());
+		assertEquals("a.docx", events.get(0).getFileName());
+
+		LibreOfficeProgressEvent last = events.get(events.size() - 1);
+		assertEquals(LibreOfficeProgressEvent.Stage.FAILED, last.getStage());
+		assertNotNull(last.getError());
+		assertTrue(last.getElapsed().toNanos() >= 0);
+	}
+
+	@Test
+	public void testProgressEventsOnSuccess() throws IOException {
+		List<LibreOfficeProgressEvent> events = new ArrayList<>();
+		LibreOfficeClient client = LibreOfficeClient.builder()
+				.progressListener(events::add)
+				.build();
+		Assumptions.assumeTrue(client.isAvailable(), "本机未安装 LibreOffice，跳过集成测试");
+		try {
+			byte[] pdf = client.convertToPdf(minimalDocx("progress"), "progress.docx");
+			assertTrue(pdf.length > 0);
+
+			List<LibreOfficeProgressEvent.Stage> stages = events.stream()
+					.map(LibreOfficeProgressEvent::getStage)
+					.toList();
+			assertEquals(LibreOfficeProgressEvent.Stage.QUEUED, stages.get(0));
+			assertTrue(stages.contains(LibreOfficeProgressEvent.Stage.PREPARING));
+			assertTrue(stages.contains(LibreOfficeProgressEvent.Stage.CONVERTING));
+			assertEquals(LibreOfficeProgressEvent.Stage.COMPLETED, stages.get(stages.size() - 1));
+
+			LibreOfficeProgressEvent last = events.get(events.size() - 1);
+			assertTrue(last.getSourceBytes() > 0);
+			assertTrue(last.getElapsed().toNanos() > 0);
+		} finally {
+			client.close();
+		}
+	}
+
+	@Test
+	public void testProgressListenerExceptionIgnored() throws IOException {
+		LibreOfficeClient client = LibreOfficeClient.builder()
+				.progressListener(event -> {
+					throw new IllegalStateException("监听器自己炸了");
+				})
+				.build();
+		Assumptions.assumeTrue(client.isAvailable(), "本机未安装 LibreOffice，跳过集成测试");
+		try {
+			byte[] pdf = client.convertToPdf(minimalDocx("boom"), "boom.docx");
+			assertTrue(pdf.length > 0);
+		} finally {
+			client.close();
+		}
 	}
 
 	@Test

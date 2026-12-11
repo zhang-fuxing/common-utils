@@ -94,6 +94,16 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 	 */
 	private static final Duration OUTPUT_GRACE = Duration.ofSeconds(5);
 
+	/**
+	 * 转换期间心跳间隔
+	 */
+	private static final long HEARTBEAT_NANOS = Duration.ofSeconds(1).toNanos();
+
+	/**
+	 * 等待进程退出的轮询间隔，决定心跳的精度
+	 */
+	private static final long POLL_MILLIS = 200L;
+
 	private final Path executable;
 
 	private final Duration timeout;
@@ -103,6 +113,8 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 	private final Path tempDirectory;
 
 	private final Map<String, String> inputFilters;
+
+	private final LibreOfficeProgressListener progressListener;
 
 	private final AtomicBoolean closed = new AtomicBoolean(false);
 
@@ -118,6 +130,7 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		this.maxConcurrency = builder.maxConcurrency;
 		this.tempDirectory = builder.tempDirectory;
 		this.inputFilters = Collections.unmodifiableMap(new LinkedHashMap<>(builder.inputFilters));
+		this.progressListener = builder.progressListener;
 	}
 
 	/**
@@ -468,30 +481,91 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		if (knownFormat != null) {
 			requireSupportedExport(sourceName, knownFormat);
 		}
-		Path soffice = requireExecutable();
+		long startNanos = System.nanoTime();
+		publish(LibreOfficeProgressEvent.Stage.QUEUED, sourceName, format, -1, startNanos, null);
 
-		ConversionTask task = newTask(sourceExtension, format);
+		ConversionTask task = null;
 		Path profile = null;
 		try {
+			Path soffice = requireExecutable();
+			task = newTask(sourceExtension, format);
 			profile = acquireProfile();
+			publish(LibreOfficeProgressEvent.Stage.PREPARING, sourceName, format, -1, startNanos, null);
 			try {
 				feeder.feed(task.inputFile);
 			} catch (IOException e) {
 				throw new LibreOfficeException("读取输入文档失败：" + e.getMessage(), e);
 			}
 
-			executeTask(task, soffice, format, profile);
+			long sourceBytes = sizeQuietly(task.inputFile);
+			publish(LibreOfficeProgressEvent.Stage.CONVERTING, sourceName, format, sourceBytes, startNanos, null);
+			Runnable heartbeat = heartbeat(sourceName, format, sourceBytes, startNanos);
+			executeTask(task, soffice, format, profile, heartbeat);
 
+			T result;
 			try {
-				return reader.read(task.outputFile);
+				result = reader.read(task.outputFile);
 			} catch (IOException e) {
 				throw new LibreOfficeException("写出转换结果失败：" + e.getMessage(), e);
 			}
+			publish(LibreOfficeProgressEvent.Stage.COMPLETED, sourceName, format, sourceBytes, startNanos, null);
+			return result;
+		} catch (RuntimeException | Error e) {
+			publish(LibreOfficeProgressEvent.Stage.FAILED, sourceName, format, -1, startNanos, e);
+			throw e;
 		} finally {
-			if (profile != null) {
+			if (profile != null && task != null) {
 				releaseProfile(profile, task.reusable);
 			}
-			deleteQuietly(task.directory);
+			if (task != null) {
+				deleteQuietly(task.directory);
+			}
+		}
+	}
+
+	/**
+	 * 发布进度事件，监听器为空时直接返回
+	 * <p>
+	 * 监听器抛出的异常一律吞掉：进度回调不该成为转换失败的原因。
+	 */
+	private void publish(LibreOfficeProgressEvent.Stage stage, String sourceName, String format,
+			long sourceBytes, long startNanos, Throwable error) {
+		LibreOfficeProgressListener listener = this.progressListener;
+		if (listener == null) {
+			return;
+		}
+		LibreOfficeProgressEvent event = new LibreOfficeProgressEvent(stage, sourceName, format, sourceBytes,
+				Duration.ofNanos(System.nanoTime() - startNanos), timeout, error);
+		try {
+			listener.onProgress(event);
+		} catch (RuntimeException ignored) {
+			// 回调异常不影响转换
+		}
+	}
+
+	/**
+	 * 心跳：转换期间每秒发一次 CONVERTING 事件，让调用方知道进程还活着
+	 */
+	private Runnable heartbeat(String sourceName, String format, long sourceBytes, long startNanos) {
+		if (progressListener == null) {
+			return () -> {
+			};
+		}
+		long[] lastNanos = {startNanos};
+		return () -> {
+			long now = System.nanoTime();
+			if (now - lastNanos[0] >= HEARTBEAT_NANOS) {
+				lastNanos[0] = now;
+				publish(LibreOfficeProgressEvent.Stage.CONVERTING, sourceName, format, sourceBytes, startNanos, null);
+			}
+		};
+	}
+
+	private static long sizeQuietly(Path file) {
+		try {
+			return Files.size(file);
+		} catch (IOException e) {
+			return -1L;
 		}
 	}
 
@@ -515,9 +589,9 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		return task;
 	}
 
-	private void executeTask(ConversionTask task, Path soffice, String format, Path profile) {
+	private void executeTask(ConversionTask task, Path soffice, String format, Path profile, Runnable heartbeat) {
 		List<String> command = buildCommand(soffice, task.inputFile, task.outputFile.getParent(), format, profile);
-		ProcessResult result = run(command, task.directory, task.logFile);
+		ProcessResult result = run(command, task.directory, task.logFile, heartbeat);
 
 		if (result.timedOut) {
 			task.reusable = false;
@@ -526,7 +600,7 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		if (result.exitCode != 0) {
 			throw new LibreOfficeException("LibreOffice 转换失败（退出码 " + result.exitCode + "）：" + result.summary());
 		}
-		if (!awaitOutput(task.outputFile)) {
+		if (!awaitOutput(task.outputFile, heartbeat)) {
 			throw new LibreOfficeException("LibreOffice 未生成输出文件：" + result.summary());
 		}
 	}
@@ -550,7 +624,7 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		return command;
 	}
 
-	private ProcessResult run(List<String> command, Path workingDirectory, Path logFile) {
+	private ProcessResult run(List<String> command, Path workingDirectory, Path logFile, Runnable heartbeat) {
 		Process process;
 		try {
 			process = new ProcessBuilder(command)
@@ -563,9 +637,15 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 					+ "，请检查安装与执行权限：" + e.getMessage(), e);
 		}
 
+		long deadline = System.nanoTime() + timeout.toNanos();
 		boolean finished;
 		try {
-			finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+			finished = process.waitFor(POLL_MILLIS, TimeUnit.MILLISECONDS);
+			// 轮询等待，期间发心跳：CLI 没有百分比，但至少能告诉调用方进程还活着
+			while (!finished && System.nanoTime() < deadline) {
+				heartbeat.run();
+				finished = process.waitFor(POLL_MILLIS, TimeUnit.MILLISECONDS);
+			}
 		} catch (InterruptedException e) {
 			terminate(process);
 			Thread.currentThread().interrupt();
@@ -618,7 +698,7 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 	 * 等待输出文件生成。正常情况进程退出时文件已写完，这里额外留一点缓冲，
 	 * 兼容 Windows 上 soffice.exe 启动器提前返回、由子进程落盘的情况。
 	 */
-	private static boolean awaitOutput(Path outputFile) {
+	private static boolean awaitOutput(Path outputFile, Runnable heartbeat) {
 		long deadline = System.nanoTime() + OUTPUT_GRACE.toNanos();
 		while (true) {
 			try {
@@ -631,6 +711,7 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 			if (System.nanoTime() >= deadline) {
 				return false;
 			}
+			heartbeat.run();
 			try {
 				Thread.sleep(100L);
 			} catch (InterruptedException e) {
@@ -926,6 +1007,8 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 
 		private final Map<String, String> inputFilters = new LinkedHashMap<>();
 
+		private LibreOfficeProgressListener progressListener;
+
 		private Builder() {
 			// CSV / TSV 必须显式指定导入参数，否则 headless 下可能停在导入向导
 			for (LibreOfficeInputFilter filter : LibreOfficeInputFilter.defaults()) {
@@ -1044,6 +1127,20 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 			for (LibreOfficeInputFilter filter : filters) {
 				inputFilter(filter);
 			}
+			return this;
+		}
+
+		/**
+		 * 转换进度回调，默认不回调
+		 * <p>
+		 * CLI 没有百分比可读，回调给的是阶段变化（受理 / 准备 / 转换中 / 完成 / 失败）
+		 * 加转换期间每秒一次心跳，用来做日志、控制台进度或推送给前端。
+		 * 现成的控制台实现：{@code LibreOfficeProgressListener.console()}。
+		 *
+		 * @param progressListener 进度回调，传 null 表示关闭
+		 */
+		public Builder progressListener(LibreOfficeProgressListener progressListener) {
+			this.progressListener = progressListener;
 			return this;
 		}
 

@@ -106,6 +106,23 @@ public final class LibreOfficeClientExample {
 	}
 
 	/**
+	 * 带进度回调的转换
+	 * <p>
+	 * CLI 没有百分比，回调给的是阶段变化 + 每秒心跳；换成自己的实现就可以写日志、
+	 * 推 SSE 或刷新前端进度条。这里用现成的控制台实现。
+	 *
+	 * @param docx 源文件
+	 * @param pdf  目标 PDF
+	 */
+	public static void convertWithProgress(Path docx, Path pdf) {
+		try (LibreOfficeClient client = LibreOfficeClient.builder()
+				.progressListener(LibreOfficeProgressListener.console())
+				.build()) {
+			client.convertToPdf(docx, pdf);
+		}
+	}
+
+	/**
 	 * 内存中的文档转 PDF
 	 * <p>
 	 * byte[] 入参和返回值都意味着文档整体在内存里，大文件请改用 {@link #fileToStream(Path, OutputStream)}。

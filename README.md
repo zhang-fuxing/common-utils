@@ -737,6 +737,75 @@ MergeableLibreOfficeClient client = MergeableLibreOfficeClient.create();
 - **大文件**：PDFBox 使用临时文件方式的流缓存（`IOUtils.createTempFileOnlyStreamCache()`），不把整个 PDF 读进堆内存；磁盘需预留约「各文档转 PDF 后体积之和」的空间
 - **并发**：合并本身是单线程的 PDFBox 操作；转换阶段仍受 `LibreOfficeClient` 的 `maxConcurrency` 限制（合并方法内部是串行转换）
 
+### 转换进度与回调
+
+LibreOffice 的 `--convert-to` **没有百分比可读**：进程启动后就不再输出任何东西，直到转换结束。想做“真实百分比”只有 UNO 的 `XStatusIndicator` 一条路，但 UNO 在 pptx 上会卡死（见上文），本库不接。
+
+所以这里提供的是「阶段 + 每秒心跳」，至少能区分“在跑”和“卡死”：
+
+| 阶段 | 含义 |
+|---|---|
+| `QUEUED` | 已受理，等转换槽位（`maxConcurrency` 满了会停在这里） |
+| `PREPARING` | 拿到槽位，正在把输入写到临时文件 |
+| `CONVERTING` | soffice 进程已启动，之后每秒一次心跳，带已耗时 |
+| `COMPLETED` | 转换完成，输出已就绪 |
+| `FAILED` | 失败，`event.getError()` 里是原因 |
+
+```java
+LibreOfficeClient client = LibreOfficeClient.builder()
+        .progressListener(event -> {
+            switch (event.getStage()) {
+                case CONVERTING -> log.info("转换中 {} 已耗时 {} ms", event.getFileName(), event.getElapsed().toMillis());
+                case COMPLETED -> log.info("完成 {}，耗时 {} ms", event.getFileName(), event.getElapsed().toMillis());
+                case FAILED -> log.warn("失败 {}：{}", event.getFileName(), event.getError().getMessage());
+                default -> { }
+            }
+        })
+        .build();
+```
+
+命令行程序可以直接用现成的控制台实现，转换期间单行覆盖刷新：
+
+```java
+LibreOfficeClient client = LibreOfficeClient.builder()
+        .progressListener(LibreOfficeProgressListener.console())
+        .build();
+```
+
+实际输出（2.3 MB docx 转 PDF，约 6 秒）：
+
+```
+[libreoffice] 已受理，等待转换槽位 sample.docx -> pdf，已耗时 0 ms
+[libreoffice] 准备输入文件 sample.docx -> pdf，已耗时 9 ms
+[libreoffice] 转换中 sample.docx -> pdf，已耗时 2300 ms，输入 2399827 字节，超时 120 s
+[libreoffice] 转换中 sample.docx -> pdf，已耗时 3321 ms，输入 2399827 字节，超时 120 s
+[libreoffice] 转换完成 sample.docx -> pdf，已耗时 6075 ms，输入 2399827 字节
+```
+
+批量转换要“第几个/共几个”时，按文件名计数即可（每次转换都会带 `fileName`）：
+
+```java
+AtomicInteger done = new AtomicInteger();
+List<Path> files = List.of(...);
+LibreOfficeClient client = LibreOfficeClient.builder()
+        .progressListener(event -> {
+            if (event.getStage() == LibreOfficeProgressEvent.Stage.COMPLETED) {
+                log.info("进度 {}/{}：{}", done.incrementAndGet(), files.size(), event.getFileName());
+            }
+        })
+        .build();
+for (Path file : files) {
+    client.convertToPdf(file, outDir.resolve(nameOf(file) + ".pdf"));
+}
+```
+
+几点说明：
+
+- 心跳固定 1 秒一次，耗时包含进程启动和退出后等待输出落盘的时间
+- 监听器抛出的异常会被吞掉，不会让转换失败
+- `maxConcurrency > 1` 时回调可能并发触发，需要自己保证线程安全
+- 合并客户端的转换阶段会照常触发这些事件，PDFBox 合并本身没有回调（通常只有几十毫秒）
+
 ### 自定义客户端
 
 ```java
@@ -823,7 +892,7 @@ public class BidService {
 - 自动配置类 `LibreOfficeAutoConfiguration` 通过 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` 注册；这套注册机制和 `@AutoConfiguration` 注解都是 Spring Boot 2.7.0 引入的，因此 2.7.x 与 3.x 通用，不需要额外的 `spring.factories`
 - **版本边界**：支持 Spring Boot 2.7.x 和 3.x。Boot 2.6 及更早没有 `AutoConfiguration.imports` 机制和 `@AutoConfiguration` 注解，不支持；Boot 2.7 应用必须运行在 JDK 17 及以上（本库字节码基线）
 - 兼容性通过 Maven profile 实测：`mvn -Pboot27 test` 会用 Spring Boot 2.7.18 重新编译并跑全部用例
-- 容器里已有自己的 `LibreOfficeClient` Bean 时不会覆盖（`@ConditionalOnMissingBean`）
+- 容器里已有自己的 `LibreOfficeClient` Bean 时不会覆盖（`@ConditionalOnMissingBean`）；需要挂进度回调、改并发策略时，就自己声明这个 Bean
 - 开发机没装 LibreOffice 也不影响应用启动，只有真正调用转换时才抛 `LibreOfficeException`，可用 `isAvailable()` 提前判断
 
 ### 注意事项
@@ -864,6 +933,8 @@ src/main/java/com/github/zhangfuxing/
 │   ├── LibreOfficeFinder.java       # soffice 可执行文件查找
 │   ├── LibreOfficeExportFormat.java # 内置导出格式枚举（docx / xlsx / pptx / pdf ...）
 │   ├── LibreOfficeDocumentType.java # 文档模块识别（Writer / Calc / Impress / Draw）
+│   ├── LibreOfficeProgressListener.java # 转换进度回调（阶段 + 每秒心跳）
+│   ├── LibreOfficeProgressEvent.java # 进度事件（阶段、耗时、输入大小、错误）
 │   ├── LibreOfficeInputFilter.java  # 内置导入过滤器枚举（CSV / TSV）
 │   ├── LibreOfficeException.java    # 转换异常
 │   └── spring/
