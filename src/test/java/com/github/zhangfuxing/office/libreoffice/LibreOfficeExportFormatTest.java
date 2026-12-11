@@ -1,5 +1,7 @@
 package com.github.zhangfuxing.office.libreoffice;
 
+import java.util.Set;
+
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -18,6 +20,7 @@ public class LibreOfficeExportFormatTest {
 	@Test
 	public void testArgument() {
 		assertEquals("pdf", LibreOfficeExportFormat.PDF.argument());
+		assertEquals("html", LibreOfficeExportFormat.HTML.argument());
 		assertEquals("doc:MS Word 97", LibreOfficeExportFormat.DOC.argument());
 		assertEquals("docx:MS Word 2007 XML", LibreOfficeExportFormat.DOCX.argument());
 		assertEquals("xls:MS Excel 97", LibreOfficeExportFormat.XLS.argument());
@@ -47,7 +50,8 @@ public class LibreOfficeExportFormatTest {
 		assertEquals(LibreOfficeExportFormat.PDF, LibreOfficeExportFormat.ofFormat(" PDF "));
 		assertEquals(LibreOfficeExportFormat.PDF, LibreOfficeExportFormat.ofFormat("pdf:writer_pdf_Export"));
 		assertEquals(LibreOfficeExportFormat.DOCX, LibreOfficeExportFormat.ofFormat("DOCX:MS Word 2007 XML"));
-		assertNull(LibreOfficeExportFormat.ofFormat("html"));
+		assertEquals(LibreOfficeExportFormat.HTML, LibreOfficeExportFormat.ofFormat("html"));
+		assertEquals(LibreOfficeExportFormat.HTML, LibreOfficeExportFormat.ofFormat("html:HTML (StarCalc)"));
 		assertNull(LibreOfficeExportFormat.ofFormat(""));
 		assertNull(LibreOfficeExportFormat.ofFormat(null));
 	}
@@ -59,6 +63,9 @@ public class LibreOfficeExportFormatTest {
 		assertTrue(LibreOfficeExportFormat.PDF.isSupportedBy(LibreOfficeDocumentType.DRAW));
 		assertTrue(LibreOfficeExportFormat.DOCX.isSupportedBy(LibreOfficeDocumentType.WRITER));
 		assertFalse(LibreOfficeExportFormat.DOCX.isSupportedBy(LibreOfficeDocumentType.CALC));
+		assertTrue(LibreOfficeExportFormat.HTML.isSupportedBy(LibreOfficeDocumentType.WRITER));
+		assertTrue(LibreOfficeExportFormat.HTML.isSupportedBy(LibreOfficeDocumentType.CALC));
+		assertFalse(LibreOfficeExportFormat.HTML.isSupportedBy(LibreOfficeDocumentType.IMPRESS));
 	}
 
 	@Test
@@ -67,5 +74,9 @@ public class LibreOfficeExportFormatTest {
 		assertEquals(LibreOfficeDocumentType.WRITER, LibreOfficeExportFormat.DOCX.getDocumentType());
 		assertEquals(LibreOfficeDocumentType.CALC, LibreOfficeExportFormat.XLSX.getDocumentType());
 		assertEquals(LibreOfficeDocumentType.IMPRESS, LibreOfficeExportFormat.PPTX.getDocumentType());
+		assertNull(LibreOfficeExportFormat.HTML.getDocumentType());
+		assertEquals(Set.of(LibreOfficeDocumentType.WRITER, LibreOfficeDocumentType.CALC),
+				LibreOfficeExportFormat.HTML.getDocumentTypes());
+		assertTrue(LibreOfficeExportFormat.PDF.getDocumentTypes().isEmpty());
 	}
 }

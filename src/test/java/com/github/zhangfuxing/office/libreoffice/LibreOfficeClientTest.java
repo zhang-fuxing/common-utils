@@ -444,6 +444,35 @@ public class LibreOfficeClientTest {
 	}
 
 	@Test
+	public void testHtmlExportForWriter() throws IOException {
+		LibreOfficeClient client = LibreOfficeClient.builder().build();
+		Assumptions.assumeTrue(client.isAvailable(), "本机未安装 LibreOffice，跳过集成测试");
+		try {
+			byte[] html = client.convert(minimalDocx("html body"), "html.docx", LibreOfficeExportFormat.HTML);
+			String text = new String(html, StandardCharsets.UTF_8);
+			assertTrue(text.contains("<html"));
+			assertTrue(text.contains("<body"));
+			// 导出时文本可能被换行拆开，压缩空白后再比对
+			assertTrue(text.replaceAll("\\s+", " ").contains("html body"));
+		} finally {
+			client.close();
+		}
+	}
+
+	@Test
+	public void testHtmlExportRejectedForImpress() throws IOException {
+		LibreOfficeClient client = LibreOfficeClient.builder().executable(MISSING_EXECUTABLE).build();
+		try {
+			IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+					() -> client.convert(minimalDocx("x"), "a.pptx", LibreOfficeExportFormat.HTML,
+							new ByteArrayOutputStream()));
+			assertTrue(error.getMessage().contains("impress_html_Export"));
+		} finally {
+			client.close();
+		}
+	}
+
+	@Test
 	public void testQueueCapacityValidation() {
 		assertThrows(IllegalArgumentException.class, () -> LibreOfficeClient.builder().queueCapacity(-2));
 

@@ -70,7 +70,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>
  * <b>格式边界</b>：{@code convertToPdf} 任何 LibreOffice 能打开的文档都能用；
  * 而 {@code convert(...)} 换格式时，目标格式必须和源文档属于同一个模块——
- * Writer（doc/docx/odt/rtf/txt）只能互转或转 PDF，Calc（xls/xlsx/ods/csv）只能互转或转 PDF，
+ * Writer（doc/docx/odt/rtf/txt）只能互转或转 PDF / HTML，Calc（xls/xlsx/ods/csv）只能互转或转 PDF / HTML，
  * Impress（ppt/pptx/odp）只能互转或转 PDF。xlsx 转 docx、pdf 转 docx 这类跨模块请求
  * 在 LibreOffice 里没有对应的导出过滤器，本库会在启动进程前抛出
  * {@link IllegalArgumentException} 并列出该模块可用的格式，详见 {@link LibreOfficeDocumentType}。
@@ -427,8 +427,8 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 	/**
 	 * 文件转换为指定格式并写入目标文件，自动创建父目录
 	 * <p>
-	 * 目标格式必须与源文档同模块：Writer 只能导出 doc/docx/odt/rtf/txt/pdf，
-	 * Calc 只能导出 xls/xlsx/ods/pdf，Impress 只能导出 ppt/pptx/odp/pdf。
+	 * 目标格式必须与源文档同模块：Writer 只能导出 doc/docx/odt/rtf/txt/html/pdf，
+	 * Calc 只能导出 xls/xlsx/ods/html/pdf，Impress 只能导出 ppt/pptx/odp/pdf。
 	 * 跨模块（如 xlsx → docx、pdf → docx）会抛 {@link IllegalArgumentException}，
 	 * 并在消息里说明源模块可用的格式；这类转换 LibreOffice 本身做不到。
 	 *
@@ -1040,6 +1040,10 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		if (sourceType == LibreOfficeDocumentType.DRAW) {
 			message.append("PDF 在 LibreOffice 中按图形文档打开，页面是图形对象，")
 					.append("转 Word / Excel / PPT 需要 OCR 或专业的 PDF 转换工具。");
+		}
+		if (format == LibreOfficeExportFormat.HTML && sourceType == LibreOfficeDocumentType.IMPRESS) {
+			message.append("Impress 的 HTML 导出过滤器是 impress_html_Export，")
+					.append("需要时请显式传 \"html:impress_html_Export\"。");
 		}
 		throw new IllegalArgumentException(message.toString());
 	}

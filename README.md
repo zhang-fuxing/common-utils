@@ -13,7 +13,7 @@
 - **反射工具**：字段读写、方法调用、构造实例；自动处理继承、私有成员、重载与变长参数，并按 JDK 版本选择访问策略
 - **Lambda 名称提取**：通过可序列化方法引用获取方法名，并按 JavaBean 规则推导字段名
 - **控制台进度条**：内置 9 种文本样式，支持自定义字符、宽度、百分比与附加文本；可原地刷新，并提供进度变化钩子
-- **文档转换**：一个 client 即可把 Word / Excel / 文本转成 PDF 并写入 `OutputStream`，无需引入 LibreOffice 的 Java 依赖；Spring Boot 环境自动装配
+- **文档转换**：一个 client 即可把 Word / Excel / 文本转成 PDF（或同模块的 docx / xlsx / HTML 等）并写入 `OutputStream`，无需引入 LibreOffice 的 Java 依赖；Spring Boot 环境自动装配
 - **多文档合并**：装饰器模式实现，不改变原有客户端；按顺序把多个文档合成一个 PDF（非 PDF 先转换再合并），合并能力可选、可拆卸
 - **转换缓存**：相同任务直接复用上次产物，可配源文件校验方式（内容哈希 / 路径 / 自动）、有效期与空闲自动清理；支持单次跳过或强制刷新缓存
 
@@ -578,14 +578,17 @@ client.convert(Paths.get("data.csv"), "pdf", Paths.get("data.pdf"));
 
 // 用内置导出格式，不用记过滤器名
 client.convert(docxBytes, "report.docx", LibreOfficeExportFormat.DOC, outputStream);
+
+// 表格转 HTML，浏览器直接打开，适合宽表预览
+client.convert(Paths.get("data.xlsx"), LibreOfficeExportFormat.HTML, Paths.get("data.html"));
 ```
 
 **目标格式必须和源文档同模块**。LibreOffice 的导出过滤器绑在模块上，跨模块没有对应过滤器：
 
 | 源文档 | 可以导出 | 不能导出 |
 |---|---|---|
-| doc / docx / odt / rtf / txt | doc、docx、odt、rtf、txt、pdf | xls、xlsx、ppt、pptx |
-| xls / xlsx / ods / csv | xls、xlsx、ods、pdf | doc、docx、ppt、pptx |
+| doc / docx / odt / rtf / txt | doc、docx、odt、rtf、txt、html、pdf | xls、xlsx、ppt、pptx |
+| xls / xlsx / ods / csv | xls、xlsx、ods、html、pdf | doc、docx、ppt、pptx |
 | ppt / pptx / odp | ppt、pptx、odp、pdf | doc、docx、xls、xlsx |
 | pdf（按 Draw 图形文档打开） | pdf | doc、docx、xls、xlsx、ppt、pptx |
 
@@ -598,11 +601,11 @@ client.convert(docxBytes, "report.docx", LibreOfficeExportFormat.DOC, outputStre
 
 ```
 不能把 data.xlsx（Calc 电子表格）导出为 DOCX（Word 2007+ 文档）：
-LibreOffice 的导出过滤器与打开文档的模块绑定，只能同模块内互转或导出 PDF。
-该模块可导出：PDF、XLS、XLSX、ODS。
+LibreOffice 的导出过滤器与打开文档的模块绑定，只能同模块内互转或导出 PDF / HTML。
+该模块可导出：PDF、HTML、XLS、XLSX、ODS。
 ```
 
-所以 `convert(...)` 的定位是「同模块换版本 / 换容器 / 转 PDF」，不是「任意格式互转」。
+所以 `convert(...)` 的定位是「同模块换版本 / 换容器 / 转 PDF 或 HTML」，不是「任意格式互转」。
 
 ### 内置导出格式 LibreOfficeExportFormat
 
@@ -611,6 +614,7 @@ LibreOffice 的导出过滤器与打开文档的模块绑定，只能同模块�
 | 枚举 | `--convert-to` 取值 | 说明 | 可用的源文档 |
 |---|---|---|---|
 | `PDF` | `pdf` | 不指定过滤器，由文档类型决定 | 全部模块 |
+| `HTML` | `html` | HTML 网页，UTF-8 | Writer、Calc |
 | `DOC` | `doc:MS Word 97` | Word 97-2003 | Writer |
 | `DOCX` | `docx:MS Word 2007 XML` | Word 2007+ | Writer |
 | `XLS` | `xls:MS Excel 97` | Excel 97-2003 | Calc |
@@ -626,14 +630,17 @@ LibreOffice 的导出过滤器与打开文档的模块绑定，只能同模块�
 ```java
 client.convert(docxBytes, "report.docx", LibreOfficeExportFormat.DOCX, outputStream);
 client.convert(xlsxBytes, "data.xlsx", LibreOfficeExportFormat.PDF, outputStream);
+client.convert(xlsxBytes, "data.xlsx", LibreOfficeExportFormat.HTML, outputStream);
 ```
 
-模块归属也可以自己查：`LibreOfficeDocumentType.ofFileName("data.xlsx")` 得到 `CALC`，`CALC.supportedFormats()` 得到 `PDF、XLS、XLSX、ODS`。
+模块归属也可以自己查：`LibreOfficeDocumentType.ofFileName("data.xlsx")` 得到 `CALC`，`CALC.supportedFormats()` 得到 `PDF、HTML、XLS、XLSX、ODS`。
 
 几个容易踩的点：
 
 - **PDF 不要写死过滤器**。`writer_pdf_Export` 只适用于 Writer，`calc_pdf_Export` 只适用于 Calc，`impress_pdf_Export` 只适用于 Impress。写死以后拿 xlsx 转 PDF 会直接失败，所以枚举里的 `PDF` 只给 `pdf`，让 LibreOffice 自己选。
-- **HTML 同理**，不同模块的过滤器名不同（`HTML (StarWriter)` / `HTML (StarCalc)` / `impress_html_Export`），需要时用字符串重载自己指定。
+- **HTML 同理**。Writer 用 `HTML (StarWriter)`、Calc 用 `HTML (StarCalc)`，所以 `HTML` 枚举同样只写 `html`，由 LibreOffice 按文档类型选过滤器，Writer 和 Calc 都能用。
+- **Impress 的 HTML 不在枚举内**：它用的是 `impress_html_Export`，通用写法选不中，需要时自己传字符串 `html:impress_html_Export`。
+- **Writer 转 HTML 会拆图片**：图片另存为同目录的 `<文件名>_html_*.png`，客户端只取 HTML 本体，图片会缺失；表格类文档（xlsx/csv）不受影响。
 - **跨模块不校验扩展名之外的线索**：模块按源文件扩展名判断，扩展名识别不出时（自定义后缀）不拦截，交给 LibreOffice 自己报错。
 - 上面这些过滤器名都在 LibreOffice 25.8 上实测过，产物文件头校验通过（doc 是 OLE2 复合文档、docx/xlsx/pptx 是 zip、rtf 以 `{\rtf` 开头、pdf 以 `%PDF` 开头）。
 

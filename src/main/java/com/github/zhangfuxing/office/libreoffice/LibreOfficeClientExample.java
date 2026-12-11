@@ -174,6 +174,21 @@ public final class LibreOfficeClientExample {
 	}
 
 	/**
+	 * 转 HTML，浏览器直接打开，适合宽表预览
+	 * <p>
+	 * Writer 与 Calc 都支持；Writer 文档里的图片会另存为同目录的 {@code <文件名>_html_*.png}，
+	 * 转换结果只取 HTML 本体时图片会缺失，表格类文档没有这个问题。
+	 *
+	 * @param source 源文件，xlsx / docx / csv 等
+	 * @param target 目标 HTML
+	 */
+	public static void toHtml(Path source, Path target) {
+		try (LibreOfficeClient client = LibreOfficeClient.create()) {
+			client.convert(source, LibreOfficeExportFormat.HTML, target);
+		}
+	}
+
+	/**
 	 * 自定义客户端：超时、并发、临时目录、导入过滤器
 	 */
 	public static LibreOfficeClient customClient() {

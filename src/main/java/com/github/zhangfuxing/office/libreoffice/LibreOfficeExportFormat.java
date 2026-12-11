@@ -1,6 +1,7 @@
 package com.github.zhangfuxing.office.libreoffice;
 
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * LibreOffice 内置导出格式
@@ -12,8 +13,8 @@ import java.util.Locale;
  * <b>格式与文档模块是绑定的</b>：导出过滤器属于某个模块，只能导出该模块的文档。
  * 也就是说，这个枚举不是“任意格式随便转”，而是“同模块内换格式，或者导出 PDF”：
  * <pre>
- * Writer（doc/docx/odt/rtf/txt）  → DOC、DOCX、ODT、RTF、TXT、PDF
- * Calc（xls/xlsx/ods/csv）        → XLS、XLSX、ODS、PDF
+ * Writer（doc/docx/odt/rtf/txt）  → DOC、DOCX、ODT、RTF、TXT、HTML、PDF
+ * Calc（xls/xlsx/ods/csv）        → XLS、XLSX、ODS、HTML、PDF
  * Impress（ppt/pptx/odp）         → PPT、PPTX、ODP、PDF
  * Draw（pdf/odg/png…）            → PDF（PDF 在 LibreOffice 里按图形文档打开，转不了 Word）
  * </pre>
@@ -22,7 +23,9 @@ import java.util.Locale;
  * <p>
  * 另外，{@code writer_pdf_Export} 只适用于 Writer，{@code calc_pdf_Export} 只适用于 Calc，
  * {@code impress_pdf_Export} 只适用于 Impress，所以 PDF 不指定过滤器名，
- * 交给 LibreOffice 按打开的文档类型自动选择。
+ * 交给 LibreOffice 按打开的文档类型自动选择。HTML 也是同样的处理：Writer 会选
+ * {@code HTML (StarWriter)}，Calc 会选 {@code HTML (StarCalc)}。Impress 的 HTML 导出
+ * 用的是另一个过滤器 {@code impress_html_Export}，通用写法选不中，所以不在枚举范围内。
  * <p>
  * 导入侧不需要这些过滤器：doc / docx / xls / xlsx / ppt / pptx 由 LibreOffice 按扩展名和
  * 文件内容自动识别，强行指定反而容易用错模块。文本类导入见 {@link LibreOfficeInputFilter}，
@@ -38,7 +41,17 @@ public enum LibreOfficeExportFormat {
 	/**
 	 * PDF，过滤器由文档类型决定（Writer / Calc / Impress 各不相同），所有模块都可导出
 	 */
-	PDF("pdf", null, null, "PDF，由 LibreOffice 按文档类型选择导出过滤器", null),
+	PDF("pdf", null, null, "PDF，由 LibreOffice 按文档类型选择导出过滤器", (LibreOfficeDocumentType) null),
+
+	/**
+	 * HTML 网页，UTF-8，Writer 与 Calc 可导出
+	 * <p>
+	 * 不指定过滤器名，由 LibreOffice 按文档类型选择 {@code HTML (StarWriter)} 或
+	 * {@code HTML (StarCalc)}。Writer 文档里的图片会另存为同目录的
+	 * {@code <文件名>_html_*.png}，只取 HTML 本体时图片会缺失；表格类文档没有这个问题。
+	 */
+	HTML("html", null, null, "HTML 网页，UTF-8，Writer 与 Calc 可导出",
+			Set.of(LibreOfficeDocumentType.WRITER, LibreOfficeDocumentType.CALC)),
 
 	/**
 	 * Word 97-2003 文档，仅 Writer 模块可导出
@@ -105,17 +118,23 @@ public enum LibreOfficeExportFormat {
 	private final String description;
 
 	/**
-	 * 导出该格式所需的模块，null 表示不限制（PDF 由各模块自行实现）
+	 * 可导出本格式的模块，空集合表示不限制（PDF 由各模块自行实现）
 	 */
-	private final LibreOfficeDocumentType documentType;
+	private final Set<LibreOfficeDocumentType> documentTypes;
 
 	LibreOfficeExportFormat(String format, String filterName, String filterOptions, String description,
 			LibreOfficeDocumentType documentType) {
+		this(format, filterName, filterOptions, description,
+				documentType == null ? Set.of() : Set.of(documentType));
+	}
+
+	LibreOfficeExportFormat(String format, String filterName, String filterOptions, String description,
+			Set<LibreOfficeDocumentType> documentTypes) {
 		this.format = format;
 		this.filterName = filterName;
 		this.filterOptions = filterOptions;
 		this.description = description;
-		this.documentType = documentType;
+		this.documentTypes = Set.copyOf(documentTypes);
 	}
 
 	/**
@@ -147,10 +166,19 @@ public enum LibreOfficeExportFormat {
 	}
 
 	/**
-	 * 导出该格式所需的文档模块，null 表示所有模块都可以导出（目前只有 PDF）
+	 * 导出该格式所需的文档模块，null 表示不限模块，或该格式可由多个模块导出
+	 * <p>
+	 * 多模块的情况（如 HTML）请用 {@link #getDocumentTypes()} 判断。
 	 */
 	public LibreOfficeDocumentType getDocumentType() {
-		return documentType;
+		return documentTypes.size() == 1 ? documentTypes.iterator().next() : null;
+	}
+
+	/**
+	 * 可导出本格式的模块集合，空集合表示不限模块
+	 */
+	public Set<LibreOfficeDocumentType> getDocumentTypes() {
+		return documentTypes;
 	}
 
 	/**
@@ -161,7 +189,7 @@ public enum LibreOfficeExportFormat {
 	 * @return 能否导出
 	 */
 	public boolean isSupportedBy(LibreOfficeDocumentType type) {
-		return documentType == null || documentType == type;
+		return documentTypes.isEmpty() || documentTypes.contains(type);
 	}
 
 	/**
