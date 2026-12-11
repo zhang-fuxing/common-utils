@@ -53,6 +53,8 @@ public class LibreOfficeAutoConfiguration {
 		if (properties.getMaxConcurrency() > 0) {
 			builder.maxConcurrency(properties.getMaxConcurrency());
 		}
+		// -1 是不限制，0 是不排队，其余值就是等待队列长度
+		builder.queueCapacity(properties.getQueueCapacity());
 		if (properties.getTempDirectory() != null && !properties.getTempDirectory().isBlank()) {
 			try {
 				builder.tempDirectory(Paths.get(properties.getTempDirectory().trim()));

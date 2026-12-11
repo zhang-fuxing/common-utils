@@ -116,6 +116,10 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 
 	private final LibreOfficeProgressListener progressListener;
 
+	private final int queueCapacity;
+
+	private final ConversionQueue queue;
+
 	private final AtomicBoolean closed = new AtomicBoolean(false);
 
 	private final Object initLock = new Object();
@@ -131,6 +135,8 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		this.tempDirectory = builder.tempDirectory;
 		this.inputFilters = Collections.unmodifiableMap(new LinkedHashMap<>(builder.inputFilters));
 		this.progressListener = builder.progressListener;
+		this.queueCapacity = builder.queueCapacity;
+		this.queue = new ConversionQueue(builder.maxConcurrency, builder.queueCapacity);
 	}
 
 	/**
@@ -486,8 +492,13 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 
 		ConversionTask task = null;
 		Path profile = null;
+		boolean queued = false;
 		try {
 			Path soffice = requireExecutable();
+			if (!queue.tryEnter()) {
+				throw new LibreOfficeQueueFullException(queueFullMessage());
+			}
+			queued = true;
 			task = newTask(sourceExtension, format);
 			profile = acquireProfile();
 			publish(LibreOfficeProgressEvent.Stage.PREPARING, sourceName, format, -1, startNanos, null);
@@ -514,6 +525,9 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 			publish(LibreOfficeProgressEvent.Stage.FAILED, sourceName, format, -1, startNanos, e);
 			throw e;
 		} finally {
+			if (queued) {
+				queue.exit();
+			}
 			if (profile != null && task != null) {
 				releaseProfile(profile, task.reusable);
 			}
@@ -521,6 +535,29 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 				deleteQuietly(task.directory);
 			}
 		}
+	}
+
+	/**
+	 * 队列已满时的提示，数字都取当前真实值，方便线上判断该调并发还是该扩容
+	 */
+	private String queueFullMessage() {
+		return "转换队列已满：在途任务已达上限 " + queue.limit()
+				+ "（并发 " + maxConcurrency + " + 等待队列 " + queueCapacity + "），当前在途 " + queue.pending()
+				+ "。请稍后重试、调大 queueCapacity，或在上游限制提交并发。";
+	}
+
+	/**
+	 * 当前等待队列长度上限，-1 表示不限制
+	 */
+	public int getQueueCapacity() {
+		return queueCapacity;
+	}
+
+	/**
+	 * 当前在途任务数（正在转换 + 等待槽位）
+	 */
+	public int getPendingConversions() {
+		return queue.pending();
 	}
 
 	/**
@@ -1003,6 +1040,8 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 
 		private int maxConcurrency = 1;
 
+		private int queueCapacity = ConversionQueue.UNLIMITED;
+
 		private Path tempDirectory = Paths.get(System.getProperty("java.io.tmpdir"));
 
 		private final Map<String, String> inputFilters = new LinkedHashMap<>();
@@ -1074,6 +1113,23 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 				throw new IllegalArgumentException("maxConcurrency 必须大于 0");
 			}
 			this.maxConcurrency = maxConcurrency;
+			return this;
+		}
+
+		/**
+		 * 等待队列上限，默认 {@code -1} 表示不限制
+		 * <p>
+		 * 在途任务（正在转换 + 等待槽位）超过 {@code maxConcurrency + queueCapacity} 时，
+		 * 新任务立即抛 {@link LibreOfficeQueueFullException}，不再无限排队。
+		 * 设为 0 表示“只允许占满并发槽位，不允许排队”，适合 Web 场景快速失败。
+		 *
+		 * @param queueCapacity 等待队列长度，-1 表示不限制
+		 */
+		public Builder queueCapacity(int queueCapacity) {
+			if (queueCapacity < ConversionQueue.UNLIMITED) {
+				throw new IllegalArgumentException("queueCapacity 必须大于等于 -1（-1 表示不限制）");
+			}
+			this.queueCapacity = queueCapacity;
 			return this;
 		}
 

@@ -27,6 +27,14 @@ public class LibreOfficePropertiesTest {
 		assertEquals(1, properties.getMaxConcurrency());
 		assertNull(properties.getTempDirectory());
 		assertFalse(properties.isMergeEnabled());
+		assertEquals(-1, properties.getQueueCapacity());
+	}
+
+	@Test
+	public void testQueueCapacity() {
+		LibreOfficeProperties properties = new LibreOfficeProperties();
+		properties.setQueueCapacity(3);
+		assertEquals(3, properties.getQueueCapacity());
 	}
 
 	@Test

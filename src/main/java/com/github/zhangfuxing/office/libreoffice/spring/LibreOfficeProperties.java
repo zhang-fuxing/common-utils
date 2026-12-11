@@ -40,6 +40,11 @@ public class LibreOfficeProperties {
 	private int maxConcurrency = 1;
 
 	/**
+	 * 等待队列上限，-1 表示不限制，0 表示不允许排队
+	 */
+	private int queueCapacity = -1;
+
+	/**
 	 * 临时文件根目录，为空时使用系统临时目录
 	 */
 	private String tempDirectory;
@@ -79,6 +84,14 @@ public class LibreOfficeProperties {
 
 	public void setMaxConcurrency(int maxConcurrency) {
 		this.maxConcurrency = maxConcurrency;
+	}
+
+	public int getQueueCapacity() {
+		return queueCapacity;
+	}
+
+	public void setQueueCapacity(int queueCapacity) {
+		this.queueCapacity = queueCapacity;
 	}
 
 	public String getTempDirectory() {

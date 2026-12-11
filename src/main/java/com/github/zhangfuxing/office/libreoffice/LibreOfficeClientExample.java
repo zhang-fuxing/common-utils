@@ -178,6 +178,8 @@ public final class LibreOfficeClientExample {
 				.timeout(Duration.ofMinutes(3))
 				// 同时运行的转换进程数，一个 soffice 一次只能转一个文件
 				.maxConcurrency(2)
+				// 等待队列上限：-1 不限制（默认），0 表示不排队，超过立即抛 LibreOfficeQueueFullException
+				.queueCapacity(4)
 				// 临时目录，需可写，转换期间会占用约 2 倍文档大小的空间
 				.tempDirectory(Paths.get(System.getProperty("java.io.tmpdir"), "libreoffice"))
 				// CSV 默认已按 逗号/双引号/UTF-8 处理，分号分隔的换成 CSV_SEMICOLON

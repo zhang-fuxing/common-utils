@@ -679,6 +679,7 @@ LibreOfficeClient.builder().inputFilter("txt", "Text (encoded):UTF8").build();
 | `convert(Path, String, OutputStream)` / `convert(Path, String, Path)` | 文件转任意格式，全程流式 |
 | `convert(Path, LibreOfficeExportFormat, OutputStream)` / `(Path, LibreOfficeExportFormat, Path)` | 文件转内置格式，全程流式 |
 | `isAvailable()` | 本机是否找到可用的 soffice |
+| `getQueueCapacity()` / `getPendingConversions()` | 队列上限与当前在途任务数，可打进监控 |
 
 ### 大文件与内存占用
 
@@ -806,6 +807,40 @@ for (Path file : files) {
 - `maxConcurrency > 1` 时回调可能并发触发，需要自己保证线程安全
 - 合并客户端的转换阶段会照常触发这些事件，PDFBox 合并本身没有回调（通常只有几十毫秒）
 
+### 并发与排队
+
+一个 soffice 进程同一时刻只处理一个转换，所以并发靠“多进程”：`maxConcurrency` 是同时运行的进程数，默认 1。
+
+超出并发槽位的任务会在客户端里排队等待。排队长度默认**不限制**，这适合后台批处理；但 Web 接口里无限排队很危险——请求会一直挂着，最后只能等超时。需要快速失败时配置 `queueCapacity`：
+
+```java
+LibreOfficeClient client = LibreOfficeClient.builder()
+        .maxConcurrency(2)      // 同时跑 2 个 soffice
+        .queueCapacity(4)       // 最多再排 4 个，超了立即抛异常
+        .build();
+```
+
+- 在途任务 = 正在转换 + 等待槽位，上限是 `maxConcurrency + queueCapacity`
+- `queueCapacity = -1`（默认）：不限制，来多少排多少
+- `queueCapacity = 0`：不允许排队，并发槽位占满就立即拒绝
+- `queueCapacity > 0`：允许排队这么多个
+
+超限时抛 `LibreOfficeQueueFullException`（继承 `LibreOfficeException`），消息里带真实数字：
+
+```
+转换队列已满：在途任务已达上限 3（并发 2 + 等待队列 1），当前在途 3。
+请稍后重试、调大 queueCapacity，或在上游限制提交并发。
+```
+
+Web 场景建议捕获它返回 503 或限流提示，不要当成 500。另外两个运行期指标可以直接打到监控里：
+
+```java
+client.getQueueCapacity();      // -1 表示不限制
+client.getPendingConversions(); // 当前在途任务数
+```
+
+`maxConcurrency` 不是越大越好：每个进程占几百 MB 内存（实测 2.3 MB 的 docx 约 280 MB），经验值是 `min(CPU 核数 / 2, 可用内存 MB / 400)`。4C8G 用 2–4，8C16G 用 4–6。
+
 ### 自定义客户端
 
 ```java
@@ -813,6 +848,7 @@ LibreOfficeClient client = LibreOfficeClient.builder()
         .executable("D:/LibreOffice/program/soffice.exe")   // 不填则自动查找
         .timeout(Duration.ofSeconds(90))                   // 单次转换超时，默认 2 分钟
         .maxConcurrency(2)                                 // 同时运行的转换进程数，默认 1
+        .queueCapacity(4)                                  // 等待队列长度，默认 -1 不限制
         .tempDirectory(Paths.get("D:/temp/libreoffice"))    // 临时目录，默认系统临时目录
         .inputFilter("txt", "Text (encoded):UTF8")         // 覆盖某类扩展名的导入过滤器
         .build();
@@ -849,6 +885,7 @@ libreoffice:
     executable: /usr/bin/soffice  # 不填则自动查找
     timeout: 2m                   # 单次转换超时
     max-concurrency: 2            # 并发转换进程数
+    queue-capacity: -1            # 等待队列上限，-1 不限制，0 不排队
     temp-directory: /data/tmp     # 临时目录，需可写
     merge-enabled: false          # 开启后额外注册可合并的客户端，需 classpath 有 PDFBox
 ```
@@ -859,6 +896,7 @@ libreoffice:
 | `libreoffice.config.executable` | 自动查找 | soffice 可执行文件路径 |
 | `libreoffice.config.timeout` | `2m` | 单次转换超时，支持 `30s` / `2m` 写法 |
 | `libreoffice.config.max-concurrency` | `1` | 同时运行的最大转换进程数 |
+| `libreoffice.config.queue-capacity` | `-1` | 等待队列上限，-1 不限制，0 表示不排队 |
 | `libreoffice.config.temp-directory` | 系统临时目录 | 转换用的临时根目录 |
 | `libreoffice.config.merge-enabled` | `false` | 是否注册 `MergeableLibreOfficeClient`，需要 PDFBox |
 
@@ -898,6 +936,7 @@ public class BidService {
 ### 注意事项
 
 - **并发**：一个 soffice 进程同一时刻只处理一个转换，需要并发就多进程，本库已按此实现；不要把 `maxConcurrency` 设成远超 CPU 的值
+- **排队**：默认不限制等待队列，请求会一直等；Web 场景建议配 `queueCapacity`（0 表示不排队），超限抛 `LibreOfficeQueueFullException`，按 503 处理
 - **超时**：超时后会强制杀掉进程树（含 soffice 派生的子进程），并把该实例的用户配置目录标记为废弃、下次重建
 - **中文乱码**：几乎都是 Linux 服务器缺中文字体，装 `fonts-noto-cjk` 或 `fonts-wqy-zenhei`
 - **CSV**：headless 下不给导入参数可能卡在导入向导，本库默认传入 `Text - txt - csv (StarCalc):44,34,76,1`（逗号、双引号、UTF-8、首行起始）；编码或分隔符不同时用 `LibreOfficeInputFilter` 切换
@@ -928,6 +967,8 @@ src/main/java/com/github/zhangfuxing/
 │   ├── LibreOfficeClient.java       # 文档转 PDF / 其他格式（CLI 调用 soffice）
 │   ├── LibreOfficeConverter.java    # 转换能力接口，供装饰器复用
 │   ├── MergeableLibreOfficeClient.java # 合并客户端（装饰器，可选 PDFBox）
+│   ├── LibreOfficeQueueFullException.java # 转换队列已满（快速失败信号）
+│   ├── ConversionQueue.java         # 在途任务计数（并发 + 等待队列上限）
 │   ├── PdfMergeSupport.java         # PDFBox 合并封装（可选依赖隔离在这里）
 │   ├── LibreOfficeClientExample.java # 可运行的用法示例（含全部调用方式）
 │   ├── LibreOfficeFinder.java       # soffice 可执行文件查找

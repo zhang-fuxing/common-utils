@@ -16,6 +16,10 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -435,6 +439,56 @@ public class LibreOfficeClientTest {
 			byte[] pdf = client.convertToPdf(minimalDocx("boom"), "boom.docx");
 			assertTrue(pdf.length > 0);
 		} finally {
+			client.close();
+		}
+	}
+
+	@Test
+	public void testQueueCapacityValidation() {
+		assertThrows(IllegalArgumentException.class, () -> LibreOfficeClient.builder().queueCapacity(-2));
+
+		LibreOfficeClient client = LibreOfficeClient.builder().build();
+		assertEquals(-1, client.getQueueCapacity());
+		assertEquals(0, client.getPendingConversions());
+
+		LibreOfficeClient zeroQueue = LibreOfficeClient.builder().queueCapacity(0).build();
+		assertEquals(0, zeroQueue.getQueueCapacity());
+	}
+
+	@Test
+	public void testQueueFullRejected() throws Exception {
+		LibreOfficeClient client = LibreOfficeClient.builder()
+				.maxConcurrency(1)
+				.queueCapacity(0)
+				.build();
+		Assumptions.assumeTrue(client.isAvailable(), "本机未安装 LibreOffice，跳过集成测试");
+
+		ExecutorService pool = Executors.newFixedThreadPool(4);
+		CountDownLatch start = new CountDownLatch(1);
+		try {
+			List<Future<String>> futures = new ArrayList<>();
+			for (int i = 0; i < 4; i++) {
+				futures.add(pool.submit(() -> {
+					start.await();
+					try {
+						client.convertToPdf(minimalDocx("queue"), "queue.docx");
+						return "ok";
+					} catch (LibreOfficeQueueFullException e) {
+						return "rejected";
+					}
+				}));
+			}
+			start.countDown();
+
+			List<String> results = new ArrayList<>();
+			for (Future<String> future : futures) {
+				results.add(future.get(2, TimeUnit.MINUTES));
+			}
+			assertTrue(results.contains("ok"), "应至少有一个任务成功");
+			assertTrue(results.contains("rejected"), "queueCapacity=0 时应有任务被拒绝");
+			assertEquals(0, client.getPendingConversions(), "任务结束后在途计数应归零");
+		} finally {
+			pool.shutdownNow();
 			client.close();
 		}
 	}

@@ -44,11 +44,13 @@ public class LibreOfficeAutoConfigurationTest {
 			properties.setExecutable("target/not-exists-soffice");
 			properties.setTimeout(Duration.ofSeconds(45));
 			properties.setMaxConcurrency(3);
+			properties.setQueueCapacity(5);
 			properties.setTempDirectory(tempDirectory.toString());
 
 			LibreOfficeClient client = new LibreOfficeAutoConfiguration().libreOfficeClient(properties);
 			try {
 				assertEquals(3, client.getMaxConcurrency());
+				assertEquals(5, client.getQueueCapacity());
 				assertEquals(Duration.ofSeconds(45), client.getTimeout());
 				assertFalse(client.isAvailable());
 			} finally {
@@ -68,6 +70,7 @@ public class LibreOfficeAutoConfigurationTest {
 		try {
 			assertEquals(1, client.getMaxConcurrency());
 			assertEquals(Duration.ofMinutes(2), client.getTimeout());
+			assertEquals(-1, client.getQueueCapacity());
 		} finally {
 			client.close();
 		}
