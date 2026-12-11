@@ -1,6 +1,9 @@
 package com.github.zhangfuxing.office.libreoffice.spring;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.util.unit.DataSize;
+
+import com.github.zhangfuxing.office.libreoffice.CacheStrategy;
 
 import java.time.Duration;
 
@@ -53,6 +56,41 @@ public class LibreOfficeProperties {
 	 * 是否注册支持文档合并的客户端，需要 classpath 中存在 PDFBox
 	 */
 	private boolean mergeEnabled = false;
+
+	/**
+	 * 转换结果缓存目录，为空表示不启用缓存
+	 */
+	private String cacheDirectory;
+
+	/**
+	 * 源文件身份计算方式
+	 */
+	private CacheStrategy cacheStrategy = CacheStrategy.AUTO;
+
+	/**
+	 * AUTO 策略下按内容哈希的最大文件大小，超过改用路径
+	 */
+	private DataSize cacheHashThreshold = DataSize.ofMegabytes(64);
+
+	/**
+	 * 缓存有效期，为空表示不过期
+	 */
+	private Duration cacheTtl;
+
+	/**
+	 * 是否开启空闲缓存自动清理
+	 */
+	private boolean cacheCleanupEnabled = false;
+
+	/**
+	 * 空闲多久算过期
+	 */
+	private Duration cacheMaxIdle = Duration.ofDays(30);
+
+	/**
+	 * 清理扫描周期
+	 */
+	private Duration cacheCleanupInterval = Duration.ofHours(1);
 
 	public boolean isEnabled() {
 		return enabled;
@@ -108,5 +146,61 @@ public class LibreOfficeProperties {
 
 	public void setMergeEnabled(boolean mergeEnabled) {
 		this.mergeEnabled = mergeEnabled;
+	}
+
+	public String getCacheDirectory() {
+		return cacheDirectory;
+	}
+
+	public void setCacheDirectory(String cacheDirectory) {
+		this.cacheDirectory = cacheDirectory;
+	}
+
+	public CacheStrategy getCacheStrategy() {
+		return cacheStrategy;
+	}
+
+	public void setCacheStrategy(CacheStrategy cacheStrategy) {
+		this.cacheStrategy = cacheStrategy;
+	}
+
+	public DataSize getCacheHashThreshold() {
+		return cacheHashThreshold;
+	}
+
+	public void setCacheHashThreshold(DataSize cacheHashThreshold) {
+		this.cacheHashThreshold = cacheHashThreshold;
+	}
+
+	public Duration getCacheTtl() {
+		return cacheTtl;
+	}
+
+	public void setCacheTtl(Duration cacheTtl) {
+		this.cacheTtl = cacheTtl;
+	}
+
+	public boolean isCacheCleanupEnabled() {
+		return cacheCleanupEnabled;
+	}
+
+	public void setCacheCleanupEnabled(boolean cacheCleanupEnabled) {
+		this.cacheCleanupEnabled = cacheCleanupEnabled;
+	}
+
+	public Duration getCacheMaxIdle() {
+		return cacheMaxIdle;
+	}
+
+	public void setCacheMaxIdle(Duration cacheMaxIdle) {
+		this.cacheMaxIdle = cacheMaxIdle;
+	}
+
+	public Duration getCacheCleanupInterval() {
+		return cacheCleanupInterval;
+	}
+
+	public void setCacheCleanupInterval(Duration cacheCleanupInterval) {
+		this.cacheCleanupInterval = cacheCleanupInterval;
 	}
 }

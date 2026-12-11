@@ -25,7 +25,7 @@ public class LibreOfficeProgressListenerTest {
 	public void testEventDescribe() {
 		LibreOfficeProgressEvent converting = new LibreOfficeProgressEvent(
 				LibreOfficeProgressEvent.Stage.CONVERTING, "report.docx", "pdf", 2048,
-				Duration.ofMillis(1200), Duration.ofMinutes(2), null);
+				Duration.ofMillis(1200), Duration.ofMinutes(2), null, false);
 
 		String text = converting.describe();
 		assertTrue(text.contains("转换中"));
@@ -38,16 +38,24 @@ public class LibreOfficeProgressListenerTest {
 
 		LibreOfficeProgressEvent completed = new LibreOfficeProgressEvent(
 				LibreOfficeProgressEvent.Stage.COMPLETED, "report.docx", "pdf", 2048,
-				Duration.ofSeconds(2), Duration.ofMinutes(2), null);
+				Duration.ofSeconds(2), Duration.ofMinutes(2), null, false);
 		assertTrue(completed.isTerminal());
 
 		IllegalStateException error = new IllegalStateException("进程被强杀");
 		LibreOfficeProgressEvent failed = new LibreOfficeProgressEvent(
 				LibreOfficeProgressEvent.Stage.FAILED, "report.docx", "pdf", -1,
-				Duration.ofSeconds(3), Duration.ofMinutes(2), error);
+				Duration.ofSeconds(3), Duration.ofMinutes(2), error, false);
 		assertTrue(failed.isTerminal());
 		assertSame(error, failed.getError());
 		assertTrue(failed.describe().contains("进程被强杀"));
+		assertFalse(failed.isFromCache());
+
+		LibreOfficeProgressEvent cached = new LibreOfficeProgressEvent(
+				LibreOfficeProgressEvent.Stage.COMPLETED, "report.docx", "pdf", 2048,
+				Duration.ofMillis(15), Duration.ofMinutes(2), null, true);
+		assertTrue(cached.isFromCache());
+		assertTrue(cached.describe().contains("命中缓存"));
+		assertFalse(completed.describe().contains("命中缓存"));
 	}
 
 	@Test
@@ -57,11 +65,11 @@ public class LibreOfficeProgressListenerTest {
 		LibreOfficeProgressListener listener = LibreOfficeProgressListener.console(out);
 
 		listener.onProgress(new LibreOfficeProgressEvent(LibreOfficeProgressEvent.Stage.QUEUED,
-				"a.docx", "pdf", -1, Duration.ZERO, Duration.ofMinutes(2), null));
+				"a.docx", "pdf", -1, Duration.ZERO, Duration.ofMinutes(2), null, false));
 		listener.onProgress(new LibreOfficeProgressEvent(LibreOfficeProgressEvent.Stage.CONVERTING,
-				"a.docx", "pdf", 1024, Duration.ofMillis(1100), Duration.ofMinutes(2), null));
+				"a.docx", "pdf", 1024, Duration.ofMillis(1100), Duration.ofMinutes(2), null, false));
 		listener.onProgress(new LibreOfficeProgressEvent(LibreOfficeProgressEvent.Stage.COMPLETED,
-				"a.docx", "pdf", 1024, Duration.ofMillis(2300), Duration.ofMinutes(2), null));
+				"a.docx", "pdf", 1024, Duration.ofMillis(2300), Duration.ofMinutes(2), null, false));
 
 		String text = buffer.toString(StandardCharsets.UTF_8);
 		assertTrue(text.contains("已受理"));

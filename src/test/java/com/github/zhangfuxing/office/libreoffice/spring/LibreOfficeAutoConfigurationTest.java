@@ -9,13 +9,16 @@ import java.time.Duration;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.util.unit.DataSize;
 
+import com.github.zhangfuxing.office.libreoffice.CacheStrategy;
 import com.github.zhangfuxing.office.libreoffice.LibreOfficeClient;
 import com.github.zhangfuxing.office.libreoffice.MergeableLibreOfficeClient;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -84,6 +87,44 @@ public class LibreOfficeAutoConfigurationTest {
 			assertNotNull(context.getBean(LibreOfficeClient.class));
 			assertNotNull(context.getBean(LibreOfficeProperties.class));
 		}
+	}
+
+	@Test
+	public void testCachePropertiesMapped() throws IOException {
+		Path cacheDirectory = Files.createTempDirectory("common-utils-libreoffice-cache-test-");
+		try {
+			LibreOfficeProperties properties = new LibreOfficeProperties();
+			properties.setExecutable("target/not-exists-soffice");
+			properties.setCacheDirectory(cacheDirectory.toString());
+			properties.setCacheStrategy(CacheStrategy.PATH);
+			properties.setCacheHashThreshold(DataSize.ofMegabytes(8));
+			properties.setCacheTtl(Duration.ofDays(2));
+			properties.setCacheCleanupEnabled(true);
+			properties.setCacheMaxIdle(Duration.ofHours(6));
+			properties.setCacheCleanupInterval(Duration.ofMinutes(30));
+
+			LibreOfficeClient client = new LibreOfficeAutoConfiguration().libreOfficeClient(properties);
+			try {
+				assertTrue(client.isCacheEnabled());
+				assertEquals(cacheDirectory.toString(), client.getCacheDirectory().toString());
+				assertEquals(0L, client.getCacheHits());
+				assertEquals(0, client.cleanExpiredCache());
+			} finally {
+				client.close();
+			}
+		} finally {
+			Files.deleteIfExists(cacheDirectory);
+		}
+	}
+
+	@Test
+	public void testCleanupWithoutCacheDirectoryFails() {
+		LibreOfficeProperties properties = new LibreOfficeProperties();
+		properties.setExecutable("target/not-exists-soffice");
+		properties.setCacheCleanupEnabled(true);
+
+		assertThrows(IllegalStateException.class,
+				() -> new LibreOfficeAutoConfiguration().libreOfficeClient(properties));
 	}
 
 	@Test

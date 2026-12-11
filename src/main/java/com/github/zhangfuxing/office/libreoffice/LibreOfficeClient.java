@@ -22,7 +22,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -43,6 +45,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 并发：一个 soffice 进程同一时刻只处理一个转换，因此这里每次转换都启动独立进程，
  * 并分配独立的 {@code -env:UserInstallation} 用户配置目录，避免多个实例争用同一个 profile。
  * {@link #getMaxConcurrency()} 控制同时运行的进程数。
+ * <p>
+ * 缓存：配置 {@code cacheDirectory} 后，相同的转换任务（同一源文件、同一目标格式、同一导入参数、
+ * 同一 LibreOffice 版本）直接复用上次的产物，不再启动进程。传 {@link CacheMode#REFRESH} 可跳过读取、
+ * 强制重转并刷新缓存，传 {@link CacheMode#BYPASS} 表示这次既不读也不写。缓存只对 {@code Path} 入参生效。
  * <p>
  * 例：
  * <pre>{@code
@@ -120,6 +126,16 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 
 	private final ConversionQueue queue;
 
+	/**
+	 * 转换结果缓存，未配置缓存目录时为 null
+	 */
+	private final ConversionCache cache;
+
+	/**
+	 * 缓存清理调度线程，守护线程，避免拖住 JVM 退出
+	 */
+	private final ScheduledExecutorService cacheCleaner;
+
 	private final AtomicBoolean closed = new AtomicBoolean(false);
 
 	private final Object initLock = new Object();
@@ -137,6 +153,27 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		this.progressListener = builder.progressListener;
 		this.queueCapacity = builder.queueCapacity;
 		this.queue = new ConversionQueue(builder.maxConcurrency, builder.queueCapacity);
+		this.cache = builder.cacheDirectory == null ? null : new ConversionCache(builder.cacheDirectory,
+				builder.cacheStrategy, builder.cacheHashThreshold, builder.cacheTtl,
+				builder.cacheCleanupEnabled ? builder.cacheMaxIdle : null, builder.executable);
+		this.cacheCleaner = startCacheCleaner(builder);
+	}
+
+	/**
+	 * 启动缓存清理线程，没配缓存或没开启清理时返回 null
+	 */
+	private ScheduledExecutorService startCacheCleaner(Builder builder) {
+		if (cache == null || !cache.isCleanupEnabled()) {
+			return null;
+		}
+		ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+			Thread thread = new Thread(runnable, "libreoffice-cache-cleaner");
+			thread.setDaemon(true);
+			return thread;
+		});
+		long interval = builder.cacheCleanupInterval.toMillis();
+		scheduler.scheduleWithFixedDelay(cache::cleanExpired, interval, interval, TimeUnit.MILLISECONDS);
+		return scheduler;
 	}
 
 	/**
@@ -244,6 +281,17 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 	}
 
 	/**
+	 * 文件转换为 PDF 并写入输出流，可指定缓存模式
+	 *
+	 * @param source       源文件
+	 * @param outputStream 输出流
+	 * @param cacheMode    缓存模式，{@link CacheMode#REFRESH} 强制重转并覆盖缓存
+	 */
+	public void convertToPdf(Path source, OutputStream outputStream, CacheMode cacheMode) {
+		convert(source, PDF, outputStream, cacheMode);
+	}
+
+	/**
 	 * 文件转换为 PDF 并写入目标文件，自动创建父目录
 	 *
 	 * @param source 源文件
@@ -269,6 +317,17 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		convert(source, PDF, target);
 	}
 
+	/**
+	 * 文件转换为 PDF 并写入目标文件，可指定缓存模式
+	 *
+	 * @param source    源文件
+	 * @param target    目标 PDF 文件
+	 * @param cacheMode 缓存模式，{@link CacheMode#REFRESH} 强制重转并覆盖缓存
+	 */
+	public void convertToPdf(Path source, Path target, CacheMode cacheMode) {
+		convert(source, PDF, target, cacheMode);
+	}
+
 	// -------------------------------------------------------------------- 转其他格式
 
 	/**
@@ -286,7 +345,7 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		if (content == null) {
 			throw new IllegalArgumentException("content 不能为 null");
 		}
-		return execute(fileName, targetFormat, input -> Files.write(input, content), Files::readAllBytes);
+		return execute(fileName, targetFormat, null, CacheMode.BYPASS, input -> Files.write(input, content), Files::readAllBytes);
 	}
 
 	/**
@@ -304,7 +363,7 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		if (outputStream == null) {
 			throw new IllegalArgumentException("outputStream 不能为 null");
 		}
-		execute(fileName, targetFormat, input -> Files.write(input, content), output -> {
+		execute(fileName, targetFormat, null, CacheMode.BYPASS, input -> Files.write(input, content), output -> {
 			copyToStream(output, outputStream);
 			return null;
 		});
@@ -325,7 +384,7 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		if (outputStream == null) {
 			throw new IllegalArgumentException("outputStream 不能为 null");
 		}
-		execute(fileName, targetFormat,
+		execute(fileName, targetFormat, null, CacheMode.BYPASS,
 				input -> Files.copy(content, input, StandardCopyOption.REPLACE_EXISTING),
 				output -> {
 					copyToStream(output, outputStream);
@@ -341,11 +400,23 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 	 * @param outputStream 输出流
 	 */
 	public void convert(Path source, String targetFormat, OutputStream outputStream) {
+		convert(source, targetFormat, outputStream, CacheMode.USE);
+	}
+
+	/**
+	 * 文件转换为指定格式并写入输出流，可指定缓存模式
+	 *
+	 * @param source       源文件
+	 * @param targetFormat 目标格式
+	 * @param outputStream 输出流
+	 * @param cacheMode    缓存模式，{@link CacheMode#REFRESH} 强制重转并覆盖缓存
+	 */
+	public void convert(Path source, String targetFormat, OutputStream outputStream, CacheMode cacheMode) {
 		Path readable = requireSource(source);
 		if (outputStream == null) {
 			throw new IllegalArgumentException("outputStream 不能为 null");
 		}
-		execute(requireFileName(readable), targetFormat,
+		execute(requireFileName(readable), targetFormat, readable, cacheMode,
 				input -> Files.copy(readable, input, StandardCopyOption.REPLACE_EXISTING),
 				output -> {
 					copyToStream(output, outputStream);
@@ -366,6 +437,18 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 	 * @param target       目标文件
 	 */
 	public void convert(Path source, String targetFormat, Path target) {
+		convert(source, targetFormat, target, CacheMode.USE);
+	}
+
+	/**
+	 * 文件转换为指定格式并写入目标文件，可指定缓存模式
+	 *
+	 * @param source       源文件
+	 * @param targetFormat 目标格式
+	 * @param target       目标文件
+	 * @param cacheMode    缓存模式，{@link CacheMode#REFRESH} 强制重转并覆盖缓存
+	 */
+	public void convert(Path source, String targetFormat, Path target, CacheMode cacheMode) {
 		Path readable = requireSource(source);
 		Path absoluteTarget = requireTarget(target);
 		Path parent = absoluteTarget.getParent();
@@ -376,7 +459,7 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 				throw new LibreOfficeException("无法创建目标目录：" + parent, e);
 			}
 		}
-		execute(requireFileName(readable), targetFormat,
+		execute(requireFileName(readable), targetFormat, readable, cacheMode,
 				input -> Files.copy(readable, input, StandardCopyOption.REPLACE_EXISTING),
 				output -> {
 					Files.copy(output, absoluteTarget, StandardCopyOption.REPLACE_EXISTING);
@@ -433,6 +516,18 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 	}
 
 	/**
+	 * 文件转换为指定格式并写入输出流，可指定缓存模式
+	 *
+	 * @param source       源文件
+	 * @param format       内置导出格式
+	 * @param outputStream 输出流
+	 * @param cacheMode    缓存模式
+	 */
+	public void convert(Path source, LibreOfficeExportFormat format, OutputStream outputStream, CacheMode cacheMode) {
+		convert(source, requireFormat(format), outputStream, cacheMode);
+	}
+
+	/**
 	 * 文件转换为指定格式并写入目标文件
 	 * <p>
 	 * 枚举里的格式同样受模块限制：{@link LibreOfficeExportFormat#DOCX} 只能从 Writer 文档转，
@@ -450,12 +545,32 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 	}
 
 	/**
-	 * 关闭客户端，清理临时目录
+	 * 文件转换为指定格式并写入目标文件，可指定缓存模式
+	 *
+	 * @param source    源文件
+	 * @param format    内置导出格式
+	 * @param target    目标文件
+	 * @param cacheMode 缓存模式
+	 *
+	 * @throws IllegalArgumentException 目标格式与源文档模块不匹配
+	 */
+	public void convert(Path source, LibreOfficeExportFormat format, Path target, CacheMode cacheMode) {
+		convert(source, requireFormat(format), target, cacheMode);
+	}
+
+	/**
+	 * 关闭客户端，停止缓存清理线程并清理临时目录
+	 * <p>
+	 * 缓存目录里的文件不会被删除，下次启动仍然可以直接复用。
 	 */
 	@Override
 	public void close() {
 		if (!closed.compareAndSet(false, true)) {
 			return;
+		}
+		ScheduledExecutorService cleaner = cacheCleaner;
+		if (cleaner != null) {
+			cleaner.shutdownNow();
 		}
 		Path root = workRoot;
 		if (root != null) {
@@ -463,19 +578,93 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		}
 	}
 
+	// ------------------------------------------------------------------ 缓存
+
+	/**
+	 * 是否启用了转换缓存
+	 */
+	public boolean isCacheEnabled() {
+		return cache != null;
+	}
+
+	/**
+	 * 缓存根目录，未启用缓存时为 null
+	 */
+	public Path getCacheDirectory() {
+		return cache == null ? null : cache.getRoot().getParent();
+	}
+
+	/**
+	 * 缓存命中次数
+	 */
+	public long getCacheHits() {
+		return cache == null ? 0L : cache.getHits();
+	}
+
+	/**
+	 * 缓存未命中次数
+	 */
+	public long getCacheMisses() {
+		return cache == null ? 0L : cache.getMisses();
+	}
+
+	/**
+	 * 缓存写入次数
+	 */
+	public long getCacheWrites() {
+		return cache == null ? 0L : cache.getWrites();
+	}
+
+	/**
+	 * 缓存清理删除的条目数
+	 */
+	public long getCacheEvictions() {
+		return cache == null ? 0L : cache.getEvictions();
+	}
+
+	/**
+	 * 缓存读写失败次数，失败不影响转换本身
+	 */
+	public long getCacheFailures() {
+		return cache == null ? 0L : cache.getFailures();
+	}
+
+	/**
+	 * 清空所有缓存
+	 *
+	 * @return 删除的条目数，未启用缓存返回 0
+	 */
+	public int clearCache() {
+		return cache == null ? 0 : cache.clear();
+	}
+
+	/**
+	 * 立即执行一次空闲清理，不受调度周期限制
+	 *
+	 * @return 删除的条目数，未开启清理返回 0
+	 */
+	public int cleanExpiredCache() {
+		return cache == null ? 0 : cache.cleanExpired();
+	}
+
 	// -------------------------------------------------------------------- 内部
 
 	/**
-	 * 转换主流程：写输入 → 执行转换 → 交出结果文件，全程磁盘中转，不整块读进内存
+	 * 转换主流程：查缓存 → 写输入 → 执行转换 → 回填缓存 → 交出结果文件
+	 * <p>
+	 * 缓存命中时不启动 soffice、不占并发槽位，连 LibreOffice 是否安装都不检查。
 	 *
 	 * @param fileName     源文件名，用于识别扩展名
 	 * @param targetFormat 目标格式
+	 * @param sourceFile   源文件，非文件入参（流、byte[]）为 null，不参与缓存
+	 * @param cacheMode    缓存模式
 	 * @param feeder       把输入写到临时文件
 	 * @param reader       读取转换结果
 	 *
 	 * @return reader 的返回值
 	 */
-	private <T> T execute(String fileName, String targetFormat, InputFeeder feeder, ResultReader<T> reader) {
+	private <T> T execute(String fileName, String targetFormat, Path sourceFile, CacheMode cacheMode,
+			InputFeeder feeder, ResultReader<T> reader) {
 		ensureOpen();
 		String sourceName = requireFileName(fileName);
 		String sourceExtension = extension(sourceName);
@@ -487,7 +676,37 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 		if (knownFormat != null) {
 			requireSupportedExport(sourceName, knownFormat);
 		}
+
 		long startNanos = System.nanoTime();
+		ConversionCache cacheRef = this.cache;
+		CacheMode mode = cacheMode == null ? CacheMode.USE : cacheMode;
+		boolean cacheable = cacheRef != null && sourceFile != null && mode != CacheMode.BYPASS;
+		String inputFilter = inputFilters.get(sourceExtension);
+		String cacheKey = null;
+		if (cacheable) {
+			try {
+				// 只算一次：未命中后回填复用，大文件不必重复哈希
+				cacheKey = cacheRef.key(sourceFile, format, inputFilter);
+			} catch (IOException | RuntimeException e) {
+				// 源文件读不了，交给后续流程报错；本次不参与缓存
+				cacheable = false;
+			}
+		}
+
+		if (cacheable && mode != CacheMode.REFRESH) {
+			Path cached = cacheRef.lookup(cacheKey, format);
+			if (cached != null) {
+				try {
+					T result = reader.read(cached);
+					publish(LibreOfficeProgressEvent.Stage.COMPLETED, sourceName, format,
+							sizeQuietly(sourceFile), startNanos, null, true);
+					return result;
+				} catch (IOException e) {
+					// 缓存文件被清理或权限变化，降级为正常转换
+				}
+			}
+		}
+
 		publish(LibreOfficeProgressEvent.Stage.QUEUED, sourceName, format, -1, startNanos, null);
 
 		ConversionTask task = null;
@@ -512,6 +731,10 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 			publish(LibreOfficeProgressEvent.Stage.CONVERTING, sourceName, format, sourceBytes, startNanos, null);
 			Runnable heartbeat = heartbeat(sourceName, format, sourceBytes, startNanos);
 			executeTask(task, soffice, format, profile, heartbeat);
+
+			if (cacheable) {
+				cacheRef.store(cacheKey, sourceFile, format, inputFilter, task.outputFile);
+			}
 
 			T result;
 			try {
@@ -567,12 +790,20 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 	 */
 	private void publish(LibreOfficeProgressEvent.Stage stage, String sourceName, String format,
 			long sourceBytes, long startNanos, Throwable error) {
+		publish(stage, sourceName, format, sourceBytes, startNanos, error, false);
+	}
+
+	/**
+	 * 发布进度事件，{@code fromCache} 标记结果是否来自缓存
+	 */
+	private void publish(LibreOfficeProgressEvent.Stage stage, String sourceName, String format,
+			long sourceBytes, long startNanos, Throwable error, boolean fromCache) {
 		LibreOfficeProgressListener listener = this.progressListener;
 		if (listener == null) {
 			return;
 		}
 		LibreOfficeProgressEvent event = new LibreOfficeProgressEvent(stage, sourceName, format, sourceBytes,
-				Duration.ofNanos(System.nanoTime() - startNanos), timeout, error);
+				Duration.ofNanos(System.nanoTime() - startNanos), timeout, error, fromCache);
 		try {
 			listener.onProgress(event);
 		} catch (RuntimeException ignored) {
@@ -1048,6 +1279,20 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 
 		private LibreOfficeProgressListener progressListener;
 
+		private Path cacheDirectory;
+
+		private CacheStrategy cacheStrategy = CacheStrategy.AUTO;
+
+		private long cacheHashThreshold = 64L * 1024 * 1024;
+
+		private Duration cacheTtl;
+
+		private boolean cacheCleanupEnabled;
+
+		private Duration cacheMaxIdle = Duration.ofDays(30);
+
+		private Duration cacheCleanupInterval = Duration.ofHours(1);
+
 		private Builder() {
 			// CSV / TSV 必须显式指定导入参数，否则 headless 下可能停在导入向导
 			for (LibreOfficeInputFilter filter : LibreOfficeInputFilter.defaults()) {
@@ -1200,7 +1445,107 @@ public class LibreOfficeClient implements LibreOfficeConverter {
 			return this;
 		}
 
+		/**
+		 * 缓存目录，不配置则不启用缓存
+		 * <p>
+		 * 缓存只对 {@code Path} 入参生效，{@code byte[]} 与流不参与缓存。
+		 *
+		 * @param cacheDirectory 缓存根目录，不存在会自动创建
+		 */
+		public Builder cacheDirectory(Path cacheDirectory) {
+			this.cacheDirectory = cacheDirectory;
+			return this;
+		}
+
+		/**
+		 * 缓存目录，不配置则不启用缓存
+		 */
+		public Builder cacheDirectory(File cacheDirectory) {
+			this.cacheDirectory = cacheDirectory == null ? null : cacheDirectory.toPath();
+			return this;
+		}
+
+		/**
+		 * 源文件身份计算方式，默认 {@link CacheStrategy#AUTO}
+		 * <p>
+		 * {@code CONTENT} 按内容哈希——换路径、改名都能命中，但大文件每次都要算一遍；
+		 * {@code PATH} 按路径 + 大小 + 修改时间——快，但文件被替换成同样大小的内容不会失效；
+		 * {@code AUTO} 小于阈值用内容哈希，超过用路径。
+		 */
+		public Builder cacheStrategy(CacheStrategy cacheStrategy) {
+			if (cacheStrategy == null) {
+				throw new IllegalArgumentException("cacheStrategy 不能为 null");
+			}
+			this.cacheStrategy = cacheStrategy;
+			return this;
+		}
+
+		/**
+		 * {@link CacheStrategy#AUTO} 下按内容哈希的最大文件大小，超过改用路径，默认 64MB
+		 *
+		 * @param bytes 阈值，单位字节
+		 */
+		public Builder cacheHashThreshold(long bytes) {
+			if (bytes <= 0) {
+				throw new IllegalArgumentException("cacheHashThreshold 必须大于 0");
+			}
+			this.cacheHashThreshold = bytes;
+			return this;
+		}
+
+		/**
+		 * 缓存有效期，从写入时间算起，超时后重新转换，默认不限制
+		 * <p>
+		 * 和空闲清理是两回事：TTL 到点必失效，空闲清理只在显式开启后删除长期没人用的条目。
+		 *
+		 * @param cacheTtl 有效期，传 null 表示不限制
+		 */
+		public Builder cacheTtl(Duration cacheTtl) {
+			if (cacheTtl != null && (cacheTtl.isNegative() || cacheTtl.isZero())) {
+				throw new IllegalArgumentException("cacheTtl 必须大于 0");
+			}
+			this.cacheTtl = cacheTtl;
+			return this;
+		}
+
+		/**
+		 * 是否开启空闲缓存自动清理，默认关闭
+		 * <p>
+		 * 开启后由守护线程按 {@link #cacheCleanupInterval(Duration)} 周期扫描，
+		 * 超过 {@link #cacheMaxIdle(Duration)} 未被使用的条目会被删除。
+		 * 必须同时配置 {@link #cacheDirectory(Path)} 才有意义。
+		 */
+		public Builder cacheCleanupEnabled(boolean cacheCleanupEnabled) {
+			this.cacheCleanupEnabled = cacheCleanupEnabled;
+			return this;
+		}
+
+		/**
+		 * 空闲多久算过期，默认 30 天，仅开启清理后生效
+		 */
+		public Builder cacheMaxIdle(Duration cacheMaxIdle) {
+			if (cacheMaxIdle == null || cacheMaxIdle.isNegative() || cacheMaxIdle.isZero()) {
+				throw new IllegalArgumentException("cacheMaxIdle 必须大于 0");
+			}
+			this.cacheMaxIdle = cacheMaxIdle;
+			return this;
+		}
+
+		/**
+		 * 清理扫描周期，默认 1 小时，仅开启清理后生效
+		 */
+		public Builder cacheCleanupInterval(Duration cacheCleanupInterval) {
+			if (cacheCleanupInterval == null || cacheCleanupInterval.isNegative() || cacheCleanupInterval.isZero()) {
+				throw new IllegalArgumentException("cacheCleanupInterval 必须大于 0");
+			}
+			this.cacheCleanupInterval = cacheCleanupInterval;
+			return this;
+		}
+
 		public LibreOfficeClient build() {
+			if (cacheCleanupEnabled && cacheDirectory == null) {
+				throw new IllegalArgumentException("开启缓存清理前必须先配置 cacheDirectory");
+			}
 			return new LibreOfficeClient(this);
 		}
 	}

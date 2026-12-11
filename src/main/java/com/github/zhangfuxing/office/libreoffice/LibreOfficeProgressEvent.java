@@ -78,8 +78,10 @@ public final class LibreOfficeProgressEvent {
 
 	private final Throwable error;
 
+	private final boolean fromCache;
+
 	LibreOfficeProgressEvent(Stage stage, String fileName, String targetFormat, long sourceBytes,
-			Duration elapsed, Duration timeout, Throwable error) {
+			Duration elapsed, Duration timeout, Throwable error, boolean fromCache) {
 		this.stage = stage;
 		this.fileName = fileName;
 		this.targetFormat = targetFormat;
@@ -87,6 +89,7 @@ public final class LibreOfficeProgressEvent {
 		this.elapsed = elapsed;
 		this.timeout = timeout;
 		this.error = error;
+		this.fromCache = fromCache;
 	}
 
 	/**
@@ -139,6 +142,13 @@ public final class LibreOfficeProgressEvent {
 	}
 
 	/**
+	 * 结果是否来自缓存（未启动 soffice）
+	 */
+	public boolean isFromCache() {
+		return fromCache;
+	}
+
+	/**
 	 * 是否为终态（完成或失败）
 	 */
 	public boolean isTerminal() {
@@ -162,6 +172,9 @@ public final class LibreOfficeProgressEvent {
 		}
 		if (stage == Stage.CONVERTING && timeout != null) {
 			text.append("，超时 ").append(timeout.toSeconds()).append(" s");
+		}
+		if (fromCache) {
+			text.append("，命中缓存");
 		}
 		if (error != null) {
 			text.append("，原因：").append(error.getMessage());

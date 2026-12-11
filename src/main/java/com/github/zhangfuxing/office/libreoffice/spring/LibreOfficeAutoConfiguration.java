@@ -63,6 +63,31 @@ public class LibreOfficeAutoConfiguration {
 						+ properties.getTempDirectory(), e);
 			}
 		}
+		boolean cacheConfigured = properties.getCacheDirectory() != null && !properties.getCacheDirectory().isBlank();
+		if (properties.isCacheCleanupEnabled() && !cacheConfigured) {
+			throw new IllegalStateException(
+					"libreoffice.config.cache-cleanup-enabled=true 时必须同时配置 cache-directory");
+		}
+		if (cacheConfigured) {
+			try {
+				builder.cacheDirectory(Paths.get(properties.getCacheDirectory().trim()));
+			} catch (InvalidPathException e) {
+				throw new IllegalStateException("libreoffice.config.cache-directory 配置非法："
+						+ properties.getCacheDirectory(), e);
+			}
+			builder.cacheStrategy(properties.getCacheStrategy());
+			if (properties.getCacheHashThreshold() != null) {
+				builder.cacheHashThreshold(properties.getCacheHashThreshold().toBytes());
+			}
+			builder.cacheTtl(properties.getCacheTtl());
+			builder.cacheCleanupEnabled(properties.isCacheCleanupEnabled());
+			if (properties.getCacheMaxIdle() != null) {
+				builder.cacheMaxIdle(properties.getCacheMaxIdle());
+			}
+			if (properties.getCacheCleanupInterval() != null) {
+				builder.cacheCleanupInterval(properties.getCacheCleanupInterval());
+			}
+		}
 		return builder.build();
 	}
 

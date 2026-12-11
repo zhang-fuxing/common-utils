@@ -15,6 +15,7 @@
 - **控制台进度条**：内置 9 种文本样式，支持自定义字符、宽度、百分比与附加文本；可原地刷新，并提供进度变化钩子
 - **文档转换**：一个 client 即可把 Word / Excel / 文本转成 PDF 并写入 `OutputStream`，无需引入 LibreOffice 的 Java 依赖；Spring Boot 环境自动装配
 - **多文档合并**：装饰器模式实现，不改变原有客户端；按顺序把多个文档合成一个 PDF（非 PDF 先转换再合并），合并能力可选、可拆卸
+- **转换缓存**：相同任务直接复用上次产物，可配源文件校验方式（内容哈希 / 路径 / 自动）、有效期与空闲自动清理；支持单次跳过或强制刷新缓存
 
 ## 环境要求
 
@@ -841,6 +842,84 @@ client.getPendingConversions(); // 当前在途任务数
 
 `maxConcurrency` 不是越大越好：每个进程占几百 MB 内存（实测 2.3 MB 的 docx 约 280 MB），经验值是 `min(CPU 核数 / 2, 可用内存 MB / 400)`。4C8G 用 2–4，8C16G 用 4–6。
 
+### 转换结果缓存
+
+配置 `cacheDirectory` 后启用缓存。相同的转换任务第二次直接复用上次的产物，**不启动 soffice、不占并发槽位，连 LibreOffice 是否安装都不检查**：
+
+```java
+LibreOfficeClient client = LibreOfficeClient.builder()
+        .cacheDirectory(Paths.get("D:/cache/libreoffice"))
+        .build();
+
+client.convertToPdf(docx, pdf1);   // 转一次，写入缓存
+client.convertToPdf(docx, pdf2);   // 命中缓存，毫秒级返回
+```
+
+缓存只对 `Path` 入参生效。`byte[]`、`InputStream` 这类没有稳定文件身份，传 `CacheMode.BYPASS` 处理，不读也不写。
+
+**什么算“相同任务”**：源文件身份 + 源扩展名 + 目标格式（含过滤器）+ 导入过滤器参数 + LibreOffice 可执行文件指纹 + 缓存布局版本，全部进 SHA-256。升级 LibreOffice 后指纹变化，旧缓存自动失效。
+
+源文件身份有三种算法：
+
+| `cacheStrategy` | 判断依据 | 适用 |
+|---|---|---|
+| `CONTENT` | 文件内容 SHA-256 | 文件会被改名、搬目录，但内容不变 |
+| `PATH` | 绝对路径 + 大小 + 修改时间 | 大文件、不想每次算哈希 |
+| `AUTO`（默认） | 小于阈值用 `CONTENT`，超过用 `PATH` | 兼顾正确性和开销 |
+
+`AUTO` 的阈值由 `cacheHashThreshold` 控制，默认 64MB。
+
+**跳过缓存**：`convert` / `convertToPdf` 的 `Path` 重载都有带 `CacheMode` 的版本。
+
+| `CacheMode` | 行为 |
+|---|---|
+| `USE`（默认） | 命中直接读，未命中转换并回填 |
+| `REFRESH` | 跳过读取，强制重转并用新结果覆盖缓存 |
+| `BYPASS` | 这次既不读也不写 |
+
+```java
+client.convertToPdf(docx, pdf, CacheMode.REFRESH);   // 源文件变了，强制刷新
+client.convertToPdf(docx, pdf, CacheMode.BYPASS);    // 一次性转换，不碰缓存
+```
+
+**空闲清理**：默认**关闭**，显式开启后才生效。开了之后由守护线程按周期扫描，超过 `cacheMaxIdle` 没被使用（命中会刷新最后使用时间）的条目被删除：
+
+```java
+LibreOfficeClient client = LibreOfficeClient.builder()
+        .cacheDirectory(Paths.get("D:/cache/libreoffice"))
+        .cacheCleanupEnabled(true)                        // 必须显式开启
+        .cacheMaxIdle(Duration.ofDays(30))                // 30 天没用就删
+        .cacheCleanupInterval(Duration.ofHours(1))        // 每小时扫一次
+        .build();
+```
+
+清理线程是守护线程，`close()` 里会 shutdown，不会拖住 JVM 退出。也可以手动触发：
+
+```java
+client.cleanExpiredCache();   // 立即清理一次，返回删除条目数
+client.clearCache();          // 清空全部缓存
+```
+
+**运行指标**（`LongAdder`，可接到监控）：
+
+```java
+client.isCacheEnabled();
+client.getCacheDirectory();
+client.getCacheHits();       // 命中
+client.getCacheMisses();     // 未命中
+client.getCacheWrites();     // 写入
+client.getCacheEvictions();  // 清理删除
+client.getCacheFailures();   // 缓存读写失败，不影响转换本身
+```
+
+几点说明：
+
+- 目录结构 `<cacheDir>/v1/<key 前两位>/<key>/`，里面有 `output.<扩展名>` 和 `entry.properties`；元数据最后写，作为提交标记，缺了或坏了就当未命中
+- 写入先落临时文件再原子 move，跨卷不支持原子 move 时退化为普通替换
+- 同一 JVM 内同 key 由客户端加锁串行化；跨进程最坏情况是重复转换一次，结果一致
+- 缓存文件读失败（被清理、权限变化）自动降级为正常转换，不让缓存成为故障点
+- 命中时进度事件只发一条 `COMPLETED`，`event.isFromCache()` 为 `true`，`describe()` 末尾带“命中缓存”
+
 ### 自定义客户端
 
 ```java
@@ -888,6 +967,13 @@ libreoffice:
     queue-capacity: -1            # 等待队列上限，-1 不限制，0 不排队
     temp-directory: /data/tmp     # 临时目录，需可写
     merge-enabled: false          # 开启后额外注册可合并的客户端，需 classpath 有 PDFBox
+    cache-directory: /data/cache  # 缓存根目录，不配则不启用缓存
+    cache-strategy: auto          # content / path / auto
+    cache-hash-threshold: 64MB    # auto 策略下超过此大小改用路径
+    cache-ttl: 7d                 # 缓存有效期，不配则不过期
+    cache-cleanup-enabled: true   # 空闲清理开关，默认 false
+    cache-max-idle: 30d           # 空闲多久算过期
+    cache-cleanup-interval: 1h    # 清理扫描周期
 ```
 
 | 配置项 | 默认值 | 说明 |
@@ -899,6 +985,13 @@ libreoffice:
 | `libreoffice.config.queue-capacity` | `-1` | 等待队列上限，-1 不限制，0 表示不排队 |
 | `libreoffice.config.temp-directory` | 系统临时目录 | 转换用的临时根目录 |
 | `libreoffice.config.merge-enabled` | `false` | 是否注册 `MergeableLibreOfficeClient`，需要 PDFBox |
+| `libreoffice.config.cache-directory` | 空 | 缓存根目录，为空不启用缓存 |
+| `libreoffice.config.cache-strategy` | `auto` | 源文件身份算法：`content` / `path` / `auto` |
+| `libreoffice.config.cache-hash-threshold` | `64MB` | `auto` 下按内容哈希的最大文件大小 |
+| `libreoffice.config.cache-ttl` | 空 | 缓存有效期，为空不过期 |
+| `libreoffice.config.cache-cleanup-enabled` | `false` | 是否开启空闲缓存自动清理 |
+| `libreoffice.config.cache-max-idle` | `30d` | 空闲多久算过期，仅开启清理后生效 |
+| `libreoffice.config.cache-cleanup-interval` | `1h` | 清理扫描周期，仅开启清理后生效 |
 
 需要合并能力时打开开关，直接注入即可：
 
@@ -944,6 +1037,7 @@ public class BidService {
 - **大文件**：`File` / `Path` / `InputStream` 入参的方法全程流式落盘，堆内存恒定，几百 MB 的文档也能转；`byte[]` 系列本身就把内容放在内存里，超大文档别用。临时目录需预留约 2 倍文档大小的磁盘空间
 - **跨模块转换不支持**：xlsx → docx、pdf → docx、pptx → xlsx 这类请求在 LibreOffice 里没有对应导出过滤器，本库会在启动进程前抛 `IllegalArgumentException` 并列出该模块可用的格式；`convertToPdf` 不受此限制，任何文档都能转 PDF
 - **PDF 不是文档**：PDF 在 LibreOffice 里按 Draw 图形文档打开，页面是图形对象，只能再导出 PDF，转 Word / Excel / PPT 需要 OCR 或专业转换工具
+- **缓存**：只对 `Path` 入参生效；缓存目录要可写且和临时目录在同一个卷上才能原子提交；升级 LibreOffice 后旧缓存自动失效；空闲清理默认关闭，`cache-cleanup-enabled=true` 才生效
 - **不支持**：加密文档、需要宏的转换、需要交互的格式（如带导入向导的纯文本）
 
 ## 构建与测试
@@ -969,6 +1063,9 @@ src/main/java/com/github/zhangfuxing/
 │   ├── MergeableLibreOfficeClient.java # 合并客户端（装饰器，可选 PDFBox）
 │   ├── LibreOfficeQueueFullException.java # 转换队列已满（快速失败信号）
 │   ├── ConversionQueue.java         # 在途任务计数（并发 + 等待队列上限）
+│   ├── ConversionCache.java         # 转换结果缓存（身份、原子写入、空闲清理）
+│   ├── CacheMode.java               # 缓存模式：USE / REFRESH / BYPASS
+│   ├── CacheStrategy.java           # 源文件身份：CONTENT / PATH / AUTO
 │   ├── PdfMergeSupport.java         # PDFBox 合并封装（可选依赖隔离在这里）
 │   ├── LibreOfficeClientExample.java # 可运行的用法示例（含全部调用方式）
 │   ├── LibreOfficeFinder.java       # soffice 可执行文件查找

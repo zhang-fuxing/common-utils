@@ -42,6 +42,12 @@ import java.util.Locale;
  * //     executable: /usr/bin/soffice
  * //     timeout: 2m
  * //     max-concurrency: 2
+ * //     cache-directory: /var/cache/libreoffice
+ * //     cache-strategy: auto
+ * //     cache-hash-threshold: 64MB
+ * //     cache-cleanup-enabled: true
+ * //     cache-max-idle: 30d
+ * //     cache-cleanup-interval: 1h
  * }</pre>
  *
  * @author 张福兴
@@ -218,6 +224,54 @@ public final class LibreOfficeClientExample {
 	public static void mergeToPdf(List<Path> documents, Path target) {
 		try (MergeableLibreOfficeClient client = new MergeableLibreOfficeClient(LibreOfficeClient.create())) {
 			client.mergeToPdf(documents, target);
+		}
+	}
+
+	/**
+	 * 启用转换缓存的客户端
+	 * <p>
+	 * 相同的转换任务第二次直接拿上次的产物，不再启动 soffice。
+	 * 这里同时开启了空闲清理：30 天没人用的缓存会被守护线程删掉，扫描周期 1 小时。
+	 *
+	 * @param cacheDirectory 缓存根目录，不存在会自动创建
+	 */
+	public static LibreOfficeClient cacheClient(Path cacheDirectory) {
+		return LibreOfficeClient.builder()
+				.cacheDirectory(cacheDirectory)
+				// 默认 AUTO：小文件按内容哈希，大文件按路径 + 大小 + 修改时间
+				.cacheStrategy(CacheStrategy.AUTO)
+				// AUTO 下超过 64MB 就不再算哈希
+				.cacheHashThreshold(64L * 1024 * 1024)
+				// 缓存最长放 7 天，到点重转（不配则永不过期）
+				.cacheTtl(Duration.ofDays(7))
+				// 空闲清理默认关闭，必须显式开启
+				.cacheCleanupEnabled(true)
+				.cacheMaxIdle(Duration.ofDays(30))
+				.cacheCleanupInterval(Duration.ofHours(1))
+				.build();
+	}
+
+	/**
+	 * 缓存命中的用法与统计
+	 * <p>
+	 * 第一次转换写入缓存，第二次命中；{@link CacheMode#REFRESH} 忽略旧缓存强制重转并刷新，
+	 * {@link CacheMode#BYPASS} 这次既不读也不写。缓存只对 {@code Path} 入参生效。
+	 *
+	 * @param docx           源文件
+	 * @param pdf            目标 PDF
+	 * @param cacheDirectory 缓存目录
+	 */
+	public static void convertWithCache(Path docx, Path pdf, Path cacheDirectory) {
+		try (LibreOfficeClient client = cacheClient(cacheDirectory)) {
+			client.convertToPdf(docx, pdf);
+			System.out.printf("命中 %d 次，未命中 %d 次，写入 %d 次%n",
+					client.getCacheHits(), client.getCacheMisses(), client.getCacheWrites());
+
+			// 源文件其实变了但不想等下次自然失效，强制重转
+			client.convertToPdf(docx, pdf, CacheMode.REFRESH);
+
+			// 一次性转换，不污染缓存
+			client.convertToPdf(docx, pdf, CacheMode.BYPASS);
 		}
 	}
 
